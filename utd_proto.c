@@ -338,12 +338,14 @@ static LevelDuration utd_tx_yield(void* context) {
     return level_duration_make(p->level, p->duration_us);
 }
 
-bool utd_tx_allowed(uint8_t profile) {
-    return furi_hal_subghz_is_tx_allowed(utd_profile_freq(profile));
+bool utd_tx_allowed(const SubGhzDevice* device, uint8_t profile) {
+    if(!device) return false;
+    return subghz_devices_check_tx(device, utd_profile_freq(profile)) == SubGhzTxAllowed;
 }
 
-bool utd_transmit(const UtdTx* tx) {
-    if(!tx || tx->kind == TpmsEncoderNone || tx->kind >= TpmsEncoderCount) return false;
+bool utd_transmit(const SubGhzDevice* device, const UtdTx* tx) {
+    if(!device || !tx || tx->kind == TpmsEncoderNone || tx->kind >= TpmsEncoderCount)
+        return false;
 
     TpmsEditValues v;
     tpms_encoder_default_values(tx->kind, &v);
@@ -374,7 +376,7 @@ bool utd_transmit(const UtdTx* tx) {
     }
 
     const uint32_t freq = utd_profile_freq(tx->profile);
-    if(!furi_hal_subghz_is_tx_allowed(freq)) {
+    if(subghz_devices_check_tx(device, freq) != SubGhzTxAllowed) {
         FURI_LOG_E(UTD_TAG, "TX not allowed on %lu", (unsigned long)freq);
         free(wave);
         return false;
@@ -388,25 +390,25 @@ bool utd_transmit(const UtdTx* tx) {
     g_txc.repeat = 0;
     g_txc.repeat_target = repeat;
 
-    furi_hal_subghz_reset();
-    furi_hal_subghz_idle();
-    furi_hal_subghz_load_custom_preset(utd_profile_preset(tx->profile));
-    furi_hal_gpio_init(&gpio_cc1101_g0, GpioModeOutputPushPull, GpioPullNo, GpioSpeedLow);
-    furi_hal_gpio_write(&gpio_cc1101_g0, false);
-    furi_hal_subghz_set_frequency_and_path(freq);
+    subghz_devices_reset(device);
+    subghz_devices_idle(device);
+    subghz_devices_load_preset(
+        device, FuriHalSubGhzPresetCustom, (uint8_t*)utd_profile_preset(tx->profile));
+    subghz_devices_set_frequency(device, freq);
 
-    bool ok = furi_hal_subghz_start_async_tx(utd_tx_yield, &g_txc);
+    bool ok = subghz_devices_set_tx(device);
+    if(ok) ok = subghz_devices_start_async_tx(device, utd_tx_yield, &g_txc);
     if(ok) {
         const uint32_t started = furi_get_tick();
         const uint32_t timeout = furi_ms_to_ticks(10000U);
-        while(!furi_hal_subghz_is_async_tx_complete()) {
+        while(!subghz_devices_is_async_complete_tx(device)) {
             if((furi_get_tick() - started) > timeout) break;
             furi_delay_ms(2U);
         }
-        ok = furi_hal_subghz_is_async_tx_complete();
-        furi_hal_subghz_stop_async_tx();
+        ok = subghz_devices_is_async_complete_tx(device);
+        subghz_devices_stop_async_tx(device);
     }
-    furi_hal_subghz_sleep();
+    subghz_devices_sleep(device);
 
     g_txc.wave = NULL;
     free(wave);

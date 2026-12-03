@@ -1,14 +1,14 @@
 App(
-    appid="universal_tpms_dashboard",
-    name="Universal TPMS Dashboard",
+    appid="universal_tpms_dashboard_ext",
+    name="Universal TPMS EXT",
     apptype=FlipperAppType.EXTERNAL,
     entry_point="universal_tpms_dashboard_app",
     requires=["gui", "storage", "notification"],
     stack_size=10 * 1024,
     fap_category="Sub-GHz",
     fap_icon="universal_tpms_dashboard.png",
-    fap_version="0.3",
-    fap_description="Nissan/Renault TPMS + all TPMS-Editor-EN protocols: monitor, transmit, pair",
+    fap_version="0.4",
+    fap_description="Universal TPMS Dashboard v0.3 with internal/external CC1101 selection",
     sources=[
         "universal_tpms_dashboard.c",
         "utd_proto.c",
