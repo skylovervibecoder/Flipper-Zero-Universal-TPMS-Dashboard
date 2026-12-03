@@ -10,6 +10,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <lib/subghz/devices/devices.h>
+
 #include "tpms_encoder.h"
 
 #ifdef __cplusplus
@@ -68,8 +70,8 @@ void utd_rx_feed(bool level, uint32_t duration_us);
 bool utd_rx_scan(UtdFrame* out);
 
 /* ---- TX ---------------------------------------------------------------- */
-bool utd_tx_allowed(uint8_t profile);
-bool utd_transmit(const UtdTx* tx);
+bool utd_tx_allowed(const SubGhzDevice* device, uint8_t profile);
+bool utd_transmit(const SubGhzDevice* device, const UtdTx* tx);
 
 /* ---- informazioni sui protocolli ---------------------------------------- */
 uint8_t utd_kind_id_len(TpmsEncoderKind kind);
