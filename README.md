@@ -2,9 +2,7 @@
 
 A Flipper Zero Momentum app for monitoring, pairing, configuring, and transmitting TPMS sensor frames.
 
-> **BETA TESTING — WORK IN PROGRESS**
->
-> This application is currently in beta testing. Features and protocol support are still being tested and may be incomplete or unreliable. Some protocols are verified, while others remain experimental. Compatibility with all sensors and vehicles is not guaranteed.
+Features and protocol support are still being tested and may be incomplete or unreliable. Some protocols are verified, while others remain experimental. Compatibility with all sensors and vehicles is not guaranteed.
 >
 > Use for research and authorized testing only. Do not rely on this application for vehicle safety or roadworthiness decisions.
 
@@ -150,9 +148,10 @@ Do not use this application as a replacement for the vehicle's original TPMS mon
 - Protocol reference: TPMS-Editor-EN by `altruista86`
 - Core ProtoView reference: `antirez`
 - Application development: Marcopiiit
+- special thanks to teiksef - Gellaci75
 
 ## Disclaimer
 
 This project is intended for educational, development, and authorized testing purposes. Use radio transmission features only where legally permitted and with equipment you are authorized to test. The developer is not responsible for damage, misuse, or consequences resulting from use of this software.
 
-**Version status: Beta — testing and development ongoing.**
+**Version status: 1.0**
