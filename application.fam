@@ -7,11 +7,12 @@ App(
     stack_size=10 * 1024,
     fap_category="Sub-GHz",
     fap_icon="universal_tpms_dashboard.png",
-    fap_version="0.4",
+    fap_version="1.0",
     fap_description="Nissan/Renault TPMS + all TPMS-Editor-EN protocols: monitor, transmit, pair",
     sources=[
         "universal_tpms_dashboard.c",
         "utd_proto.c",
+        "radio_device.c",
         "native_codec.c",
         "safe_file.c",
         "lf_wake.c",

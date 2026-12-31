@@ -5,6 +5,7 @@
  * e l'estrazione dei campi seguono proto6_bridge.c di TPMS-Editor-EN.
  */
 #include "utd_proto.h"
+#include "radio_device.h"
 #include "protocols/proto6/proto6_core.h"
 #include "protocols/proto6/custom_presets.h"
 
@@ -351,28 +352,34 @@ bool utd_radio_tx(uint32_t freq_hz, const uint8_t* preset, UtdTxYield yield, voi
         return false;
     }
 
-    furi_hal_subghz_reset();
-    furi_hal_subghz_idle();
-    furi_hal_subghz_load_custom_preset(preset);
-    furi_hal_gpio_init(&gpio_cc1101_g0, GpioModeOutputPushPull, GpioPullNo, GpioSpeedLow);
-    furi_hal_gpio_write(&gpio_cc1101_g0, false);
-    furi_hal_subghz_set_frequency_and_path(freq_hz);
+    const SubGhzDevice* radio = radio_device_acquire();
+    if(!radio) return false;
 
-    bool ok = furi_hal_subghz_start_async_tx(yield, ctx);
+    subghz_devices_reset(radio);
+    subghz_devices_idle(radio);
+    subghz_devices_load_preset(radio, FuriHalSubGhzPresetCustom, (uint8_t*)preset);
+    const GpioPin* data_pin = subghz_devices_get_data_gpio(radio);
+    furi_hal_gpio_init(data_pin, GpioModeOutputPushPull, GpioPullNo, GpioSpeedLow);
+    furi_hal_gpio_write(data_pin, false);
+    subghz_devices_set_frequency(radio, freq_hz);
+
+    bool ok = subghz_devices_start_async_tx(radio, yield, ctx);
     if(ok) {
         const uint32_t started = furi_get_tick();
         const uint32_t timeout = furi_ms_to_ticks(UTD_TX_TIMEOUT_MS);
-        while(!furi_hal_subghz_is_async_tx_complete()) {
+        while(!subghz_devices_is_async_complete_tx(radio)) {
             if((furi_get_tick() - started) > timeout) {
                 FURI_LOG_E(UTD_TAG, "TX timeout");
                 break;
             }
             furi_delay_ms(2U);
         }
-        ok = furi_hal_subghz_is_async_tx_complete();
-        furi_hal_subghz_stop_async_tx();
+        ok = subghz_devices_is_async_complete_tx(radio);
+        subghz_devices_stop_async_tx(radio);
     }
-    furi_hal_subghz_sleep();
+    subghz_devices_idle(radio);
+    subghz_devices_sleep(radio);
+    radio_device_release(radio);
     return ok;
 }
 

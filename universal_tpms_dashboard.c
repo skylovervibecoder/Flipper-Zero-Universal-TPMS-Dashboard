@@ -81,6 +81,7 @@
 #include "native_codec.h"
 #include "safe_file.h"
 #include "utd_proto.h"
+#include "radio_device.h"
 
 #define TAG "UnivTPMS"
 
@@ -92,6 +93,10 @@
 #define CONFIG_DIR      EXT_PATH("apps_data/universal_tpms_dashboard")
 #define LEGACY_DIR      EXT_PATH("apps_data/nissan_dashboard") /* dati della vecchia app */
 #define CONFIG_PATH     CONFIG_DIR "/config.txt"
+/* modulo radio: impostazione del Flipper, non dell'auto, quindi file separato */
+#define MODULE_PATH     CONFIG_DIR "/module.txt"
+#define MODULE_FILETYPE "Universal TPMS Module"
+#define MODULE_VERSION  1U
 #define CONFIG_FILETYPE "Universal TPMS Config"
 #define CONFIG_FILETYPE_OLD "Nissan Dashboard Config"
 #define CONFIG_VERSION        2U
@@ -132,15 +137,16 @@
 #define DRAIN_MAX     1024U
 
 #define MENU_ITEMS  5U
-#define SET_ROWS    11U /* 4 ID + Protocollo + Radio + Salva + Salva con nome + Carica + Elimina + Predefiniti */
+#define SET_ROWS    12U /* 4 ID + Protocollo + Radio + Modulo + Salva + Salva con nome + Carica + Elimina + Predefiniti */
 #define SET_VISIBLE 5U
 #define SET_PROTO   4U
 #define SET_RADIO   5U
-#define SET_SAVE    6U
-#define SET_SAVEAS  7U
-#define SET_LOAD    8U
-#define SET_DELETE  9U
-#define SET_DEFAULT 10U
+#define SET_MODULE  6U
+#define SET_SAVE    7U
+#define SET_SAVEAS  8U
+#define SET_LOAD    9U
+#define SET_DELETE  10U
+#define SET_DEFAULT 11U
 
 /* ------------------------------------------------------------------------ */
 /* Sensori, in ordine: ANT SX, ANT DX, POST SX, POST DX.                      */
@@ -369,6 +375,8 @@ typedef struct {
     uint32_t frames_fixed; /* frame con 1 bit errato recuperati (vedi native_frame_recover) */
     float rssi_peak;       /* RSSI con tenuta del picco, dBm (indicatore per orientare l'antenna) */
     bool utd_fail;  /* memoria insufficiente per i protocolli di TPMS-Editor */
+    bool radio_fail; /* EXT scelto ma il modulo esterno non risponde */
+    const SubGhzDevice* radio; /* radio in uso, valida solo con rx_active */
     int8_t swallow_key; /* tasto di cui ignorare gli eventi fino al rilascio (-1 = nessuno) */
 
     /* Impostazioni */
@@ -816,6 +824,41 @@ static bool car_load(const char* name) {
     return true;
 }
 
+static void module_save(void) {
+    Storage* st = furi_record_open(RECORD_STORAGE);
+    storage_simply_mkdir(st, EXT_PATH("apps_data"));
+    storage_simply_mkdir(st, CONFIG_DIR);
+
+    SafeFile sf;
+    if(safefile_begin(&sf, st, MODULE_PATH)) {
+        FlipperFormat* ff = safefile_ff(&sf);
+        uint32_t mode = (uint32_t)radio_device_get_mode();
+        bool ok = flipper_format_write_header_cstr(ff, MODULE_FILETYPE, MODULE_VERSION) &&
+                  flipper_format_write_uint32(ff, "Module", &mode, 1);
+        safefile_commit(&sf, ok);
+    }
+    furi_record_close(RECORD_STORAGE);
+}
+
+static void module_load(void) {
+    Storage* st = furi_record_open(RECORD_STORAGE);
+    FlipperFormat* ff = flipper_format_file_alloc(st);
+    FuriString* ft = furi_string_alloc();
+    if(flipper_format_file_open_existing(ff, MODULE_PATH)) {
+        uint32_t ver = 0;
+        uint32_t mode = 0;
+        if(flipper_format_read_header(ff, ft, &ver) &&
+           furi_string_cmp_str(ft, MODULE_FILETYPE) == 0 && ver == MODULE_VERSION &&
+           flipper_format_read_uint32(ff, "Module", &mode, 1)) {
+            radio_device_set_mode((RadioMode)mode);
+        }
+        flipper_format_file_close(ff);
+    }
+    furi_string_free(ft);
+    flipper_format_free(ff);
+    furi_record_close(RECORD_STORAGE);
+}
+
 /* config.txt: ricorda l'auto usata per ultima. */
 static void active_save(void) {
     if(!G.car_name[0]) return;
@@ -1167,21 +1210,27 @@ static void rx_radio_start(App* app) {
         preset = utd_profile_preset(app->rx_profile);
         freq = utd_profile_freq(app->rx_profile);
     }
-    furi_hal_subghz_reset();
-    furi_hal_subghz_idle();
-    furi_hal_subghz_load_custom_preset(preset);
-    furi_hal_gpio_init(&gpio_cc1101_g0, GpioModeInput, GpioPullNo, GpioSpeedLow);
-    furi_hal_subghz_set_frequency_and_path(freq);
-    furi_hal_subghz_flush_rx();
-    furi_hal_subghz_rx();
-    furi_hal_subghz_start_async_rx(rx_callback, app->rxbuf);
+    subghz_devices_reset(app->radio);
+    subghz_devices_idle(app->radio);
+    subghz_devices_load_preset(app->radio, FuriHalSubGhzPresetCustom, (uint8_t*)preset);
+    furi_hal_gpio_init(
+        subghz_devices_get_data_gpio(app->radio), GpioModeInput, GpioPullNo, GpioSpeedLow);
+    subghz_devices_set_frequency(app->radio, freq);
+    subghz_devices_flush_rx(app->radio);
+    subghz_devices_start_async_rx(app->radio, rx_callback, app->rxbuf);
 }
 
 static void rx_enter(App* app) {
     app->utd_fail = false;
+    app->radio_fail = false;
     if(!proto_is_native() && !utd_init()) { /* idempotente: riprova se prima non c'era memoria */
         app->utd_fail = true;
         return; /* rx_active resta false: nulla da ascoltare */
+    }
+    app->radio = radio_device_acquire();
+    if(!app->radio) {
+        app->radio_fail = true;
+        return; /* EXT scelto ma il modulo non risponde */
     }
     app->rxbuf =
         furi_stream_buffer_alloc(RX_BUF_ITEMS * sizeof(LevelDuration), sizeof(LevelDuration));
@@ -1206,8 +1255,11 @@ static void rx_enter(App* app) {
 
 static void rx_leave(App* app) {
     if(!app->rx_active) return;
-    furi_hal_subghz_stop_async_rx();
-    furi_hal_subghz_sleep();
+    subghz_devices_stop_async_rx(app->radio);
+    subghz_devices_idle(app->radio);
+    subghz_devices_sleep(app->radio);
+    radio_device_release(app->radio);
+    app->radio = NULL;
     furi_stream_buffer_free(app->rxbuf);
     app->rxbuf = NULL;
     app->rx_active = false;
@@ -1220,7 +1272,7 @@ static void rx_hop_poll(App* app) {
     if((now - app->rx_hop_tick) < furi_ms_to_ticks(AUTO_HOP_MS)) return;
     app->rx_hop_tick = now;
 
-    furi_hal_subghz_stop_async_rx();
+    subghz_devices_stop_async_rx(app->radio);
     app->rx_auto_n = (uint8_t)((app->rx_auto_n + 1U) % UTD_PROFILES);
     app->rx_profile = utd_profile_auto_order(app->rx_auto_n);
     furi_stream_buffer_reset(app->rxbuf);
@@ -1714,13 +1766,17 @@ static bool tx_run_one(App* app, uint8_t idx) {
     return ok;
 }
 
+static const char* tx_error_text(void) {
+    return radio_device_missing() ? "No module" : "TX error";
+}
+
 static void tx_send_one(App* app, uint8_t idx) {
     if(G.proto == PROTO_AUTO) {
         snprintf(app->tx_msg, sizeof(app->tx_msg), "Pair first");
         return;
     }
     bool ok = tx_run_one(app, idx);
-    snprintf(app->tx_msg, sizeof(app->tx_msg), ok ? "Sent" : "TX error");
+    snprintf(app->tx_msg, sizeof(app->tx_msg), "%s", ok ? "Sent" : tx_error_text());
 }
 
 static void tx_send_all(App* app) {
@@ -1748,7 +1804,7 @@ static void tx_send_all(App* app) {
     if(aborted) {
         snprintf(app->tx_msg, sizeof(app->tx_msg), "Aborted");
     } else {
-        snprintf(app->tx_msg, sizeof(app->tx_msg), ok ? "Sent 4/4" : "TX error");
+        snprintf(app->tx_msg, sizeof(app->tx_msg), "%s", ok ? "Sent 4/4" : tx_error_text());
     }
 }
 
@@ -1861,11 +1917,13 @@ static void draw_menu(Canvas* canvas, const App* app) {
 
 static void draw_about(Canvas* canvas) {
     canvas_set_font(canvas, FontPrimary);
-    canvas_draw_str_aligned(canvas, 64, 10, AlignCenter, AlignCenter, "Universal TPMS");
+    canvas_draw_str_aligned(canvas, 64, 6, AlignCenter, AlignCenter, "Universal TPMS");
     canvas_set_font(canvas, FontSecondary);
-    canvas_draw_str_aligned(canvas, 64, 24, AlignCenter, AlignCenter, "Dashboard 0.4.0beta");
-    canvas_draw_str_aligned(canvas, 64, 38, AlignCenter, AlignCenter, "created by Marcopiiit");
-    canvas_draw_str_aligned(canvas, 64, 52, AlignCenter, AlignCenter, "codecs: TPMS-Editor-EN");
+    canvas_draw_str_aligned(canvas, 64, 17, AlignCenter, AlignCenter, "Dashboard 1.0");
+    canvas_draw_str_aligned(canvas, 64, 27, AlignCenter, AlignCenter, "created by Marcopiiit");
+    canvas_draw_str_aligned(canvas, 64, 37, AlignCenter, AlignCenter, "codecs: TPMS-Editor-EN");
+    canvas_draw_str_aligned(canvas, 64, 49, AlignCenter, AlignCenter, "Special thanks:");
+    canvas_draw_str_aligned(canvas, 64, 59, AlignCenter, AlignCenter, "teiksef, Gellaci75");
 }
 
 /* ---- RX ------------------------------------------------------------------ */
@@ -1892,6 +1950,14 @@ static void draw_rx(Canvas* canvas, const App* app) {
         canvas_draw_str_aligned(canvas, 64, 24, AlignCenter, AlignCenter, "Not enough memory");
         canvas_set_font(canvas, FontSecondary);
         canvas_draw_str_aligned(canvas, 64, 38, AlignCenter, AlignCenter, "for this type");
+        return;
+    }
+
+    if(app->radio_fail) {
+        canvas_set_font(canvas, FontPrimary);
+        canvas_draw_str_aligned(canvas, 64, 24, AlignCenter, AlignCenter, "No external radio");
+        canvas_set_font(canvas, FontSecondary);
+        canvas_draw_str_aligned(canvas, 64, 38, AlignCenter, AlignCenter, "Check it or use AUTO");
         return;
     }
 
@@ -2074,6 +2140,10 @@ static void draw_settings(Canvas* canvas, const App* app) {
             canvas_draw_str_aligned(canvas, 5, y0 + 5, AlignLeft, AlignCenter, k_names[r]);
             id_str(G.id[r], id_first_byte(), proto_id_len(), true, buf, sizeof(buf));
             canvas_draw_str_aligned(canvas, 119, y0 + 5, AlignRight, AlignCenter, buf);
+        } else if(r == SET_MODULE) {
+            canvas_draw_str_aligned(canvas, 5, y0 + 5, AlignLeft, AlignCenter, "Module");
+            canvas_draw_str_aligned(
+                canvas, 119, y0 + 5, AlignRight, AlignCenter, radio_device_label());
         } else if(r == SET_PROTO || r == SET_RADIO) {
             char val[20];
             if(r == SET_PROTO) {
@@ -2178,6 +2248,12 @@ static void draw_pair(Canvas* canvas, const App* app) {
     if(app->utd_fail) {
         canvas_draw_str_aligned(canvas, 64, 27, AlignCenter, AlignCenter, "Not enough memory");
         canvas_draw_str_aligned(canvas, 64, 39, AlignCenter, AlignCenter, "for this type");
+        return;
+    }
+
+    if(app->radio_fail) {
+        canvas_draw_str_aligned(canvas, 64, 27, AlignCenter, AlignCenter, "No external radio");
+        canvas_draw_str_aligned(canvas, 64, 39, AlignCenter, AlignCenter, "Check it or use AUTO");
         return;
     }
 
@@ -2587,6 +2663,14 @@ static void settings_cycle_radio(App* app, int dir) {
     app->set_msg[0] = 0;
 }
 
+static void settings_cycle_module(App* app, int dir) {
+    radio_device_set_mode(
+        (RadioMode)(((int)radio_device_get_mode() + (int)RadioModeCount + dir) %
+                    (int)RadioModeCount));
+    module_save();
+    app->set_msg[0] = 0;
+}
+
 static bool on_input_settings(App* app, const InputEvent* ev) {
     if(ev->type != InputTypeShort && ev->type != InputTypeRepeat) return false;
     switch(ev->key) {
@@ -2607,6 +2691,8 @@ static bool on_input_settings(App* app, const InputEvent* ev) {
             settings_cycle_proto(app, (ev->key == InputKeyRight) ? 1 : -1);
         } else if(app->set_sel == SET_RADIO) {
             settings_cycle_radio(app, (ev->key == InputKeyRight) ? 1 : -1);
+        } else if(app->set_sel == SET_MODULE) {
+            settings_cycle_module(app, (ev->key == InputKeyRight) ? 1 : -1);
         } else {
             return false;
         }
@@ -2617,6 +2703,8 @@ static bool on_input_settings(App* app, const InputEvent* ev) {
             settings_cycle_proto(app, 1);
         } else if(app->set_sel == SET_RADIO) {
             settings_cycle_radio(app, 1);
+        } else if(app->set_sel == SET_MODULE) {
+            settings_cycle_module(app, 1);
         } else if(app->set_sel < N_WHEELS) {
             app->edit_wheel = app->set_sel;
             app->edit_pos = 0;
@@ -2709,7 +2797,7 @@ static bool lf_abort_cb(void* ctx) {
 /* Impulso LF 125 kHz per svegliare i sensori. Il ricevitore sub-GHz resta attivo
  * (hardware separato): la risposta del sensore arriva subito dopo l'impulso. */
 static void pair_lf_wake(App* app) {
-    if(app->utd_fail) return;
+    if(app->utd_fail || app->radio_fail) return;
     app->swallow_key = (int8_t)InputKeyUp; /* ignora i Repeat/Short residui del tasto tenuto */
     app->lf_active = true;
     snprintf(app->pair_msg, sizeof(app->pair_msg), "LF wake...");
@@ -2948,6 +3036,8 @@ int32_t universal_tpms_dashboard_app(void* p) {
         furi_record_close(RECORD_STORAGE);
     }
     active_load(); /* ultima auto usata, se c'e' */
+    radio_device_init();
+    module_load();
 
     app->q = furi_message_queue_alloc(8, sizeof(InputEvent));
     app->notif = furi_record_open(RECORD_NOTIFICATION);
@@ -2970,7 +3060,7 @@ int32_t universal_tpms_dashboard_app(void* p) {
         if(app->rx_active) {
             changed = rx_poll(app);
             /* picco con decadimento lento (~50 dB/s): un burst del sensore dura pochi ms */
-            float r = furi_hal_subghz_get_rssi();
+            float r = subghz_devices_get_rssi(app->radio);
             app->rssi_peak = (r > app->rssi_peak) ? r : (app->rssi_peak - 0.25f);
             if(app->rssi_peak < -120.0f) app->rssi_peak = -120.0f;
         }
@@ -2998,6 +3088,7 @@ int32_t universal_tpms_dashboard_app(void* p) {
     rx_leave(app);
     state_unlock();
     utd_deinit();
+    radio_device_deinit();
     notification_message(app->notif, &sequence_reset_rgb);
     furi_record_close(RECORD_NOTIFICATION);
 
