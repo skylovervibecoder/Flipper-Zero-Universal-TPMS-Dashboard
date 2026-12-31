@@ -342,6 +342,40 @@ bool utd_tx_allowed(uint8_t profile) {
     return furi_hal_subghz_is_tx_allowed(utd_profile_freq(profile));
 }
 
+#define UTD_TX_TIMEOUT_MS 10000U
+
+bool utd_radio_tx(uint32_t freq_hz, const uint8_t* preset, UtdTxYield yield, void* ctx) {
+    if(!preset || !yield) return false;
+    if(!furi_hal_subghz_is_tx_allowed(freq_hz)) {
+        FURI_LOG_E(UTD_TAG, "TX not allowed on %lu", (unsigned long)freq_hz);
+        return false;
+    }
+
+    furi_hal_subghz_reset();
+    furi_hal_subghz_idle();
+    furi_hal_subghz_load_custom_preset(preset);
+    furi_hal_gpio_init(&gpio_cc1101_g0, GpioModeOutputPushPull, GpioPullNo, GpioSpeedLow);
+    furi_hal_gpio_write(&gpio_cc1101_g0, false);
+    furi_hal_subghz_set_frequency_and_path(freq_hz);
+
+    bool ok = furi_hal_subghz_start_async_tx(yield, ctx);
+    if(ok) {
+        const uint32_t started = furi_get_tick();
+        const uint32_t timeout = furi_ms_to_ticks(UTD_TX_TIMEOUT_MS);
+        while(!furi_hal_subghz_is_async_tx_complete()) {
+            if((furi_get_tick() - started) > timeout) {
+                FURI_LOG_E(UTD_TAG, "TX timeout");
+                break;
+            }
+            furi_delay_ms(2U);
+        }
+        ok = furi_hal_subghz_is_async_tx_complete();
+        furi_hal_subghz_stop_async_tx();
+    }
+    furi_hal_subghz_sleep();
+    return ok;
+}
+
 bool utd_transmit(const UtdTx* tx) {
     if(!tx || tx->kind == TpmsEncoderNone || tx->kind >= TpmsEncoderCount) return false;
 
@@ -373,13 +407,6 @@ bool utd_transmit(const UtdTx* tx) {
         return false;
     }
 
-    const uint32_t freq = utd_profile_freq(tx->profile);
-    if(!furi_hal_subghz_is_tx_allowed(freq)) {
-        FURI_LOG_E(UTD_TAG, "TX not allowed on %lu", (unsigned long)freq);
-        free(wave);
-        return false;
-    }
-
     uint8_t repeat = v.repeat_count;
     if(repeat > 10U) repeat = 10U;
 
@@ -388,25 +415,8 @@ bool utd_transmit(const UtdTx* tx) {
     g_txc.repeat = 0;
     g_txc.repeat_target = repeat;
 
-    furi_hal_subghz_reset();
-    furi_hal_subghz_idle();
-    furi_hal_subghz_load_custom_preset(utd_profile_preset(tx->profile));
-    furi_hal_gpio_init(&gpio_cc1101_g0, GpioModeOutputPushPull, GpioPullNo, GpioSpeedLow);
-    furi_hal_gpio_write(&gpio_cc1101_g0, false);
-    furi_hal_subghz_set_frequency_and_path(freq);
-
-    bool ok = furi_hal_subghz_start_async_tx(utd_tx_yield, &g_txc);
-    if(ok) {
-        const uint32_t started = furi_get_tick();
-        const uint32_t timeout = furi_ms_to_ticks(10000U);
-        while(!furi_hal_subghz_is_async_tx_complete()) {
-            if((furi_get_tick() - started) > timeout) break;
-            furi_delay_ms(2U);
-        }
-        ok = furi_hal_subghz_is_async_tx_complete();
-        furi_hal_subghz_stop_async_tx();
-    }
-    furi_hal_subghz_sleep();
+    bool ok = utd_radio_tx(
+        utd_profile_freq(tx->profile), utd_profile_preset(tx->profile), utd_tx_yield, &g_txc);
 
     g_txc.wave = NULL;
     free(wave);

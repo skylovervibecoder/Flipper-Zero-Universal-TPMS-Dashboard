@@ -55,8 +55,11 @@
  *              duplicates are allowed while editing. OK saves: it needs all four
  *              wheels covered and gives an error if a wheel is used twice.
  *              Hold OK to clear the list; Back returns to menu
+ *              Hold UP: LF wake - 250 ms burst at 125 kHz from the RFID coil, to wake
+ *              sensors that sleep while the car is parked (hold the Flipper back
+ *              against the tyre sidewall near the valve; RX stays on)
  *   Settings   Up/Down selects an item, OK opens/runs it, Back returns to menu
- *              Proto / Radio rows: Left/Right (or OK) change protocol / radio profile
+ *              Type / Radio rows: Left/Right (or OK) change sensor type / radio profile
  *              (changing protocol resets IDs: re-pair or type them again)
  *              Save / Save as / Load vehicle (Left deletes a selected vehicle)
  *              Delete vehicle: pick a saved vehicle, OK twice to confirm
@@ -74,16 +77,16 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "lf_wake.h"
+#include "native_codec.h"
+#include "safe_file.h"
 #include "utd_proto.h"
 
 #define TAG "UnivTPMS"
 
 #define FREQ_HZ      433920000UL
-#define TE_US        50U
 #define REPEATS      4U
-#define GAP_US       10000U
-#define FRAME_LEN    9U
-#define MAX_PULSES   900U
+#define MAX_PULSES   NATIVE_MAX_PULSES(REPEATS)
 #define PROFILE_ROOT EXT_PATH("apps_data/tpms_editor")
 
 #define CONFIG_DIR      EXT_PATH("apps_data/universal_tpms_dashboard")
@@ -125,10 +128,8 @@
 #define KPA_REAR_DEFAULT  210U
 #define KPA_MAX           500U
 
-#define RX_BUF_ITEMS  2048U
+#define RX_BUF_ITEMS  4096U /* margine per quando il ciclo principale aspetta il lock (disegno) */
 #define DRAIN_MAX     1024U
-#define SYNC_NORMAL   0x556UL /* simboli ...0101 0101 0110 (fine preambolo) */
-#define SYNC_INVERTED 0xAA9UL /* stessa cosa a polarita' invertita */
 
 #define MENU_ITEMS  5U
 #define SET_ROWS    11U /* 4 ID + Protocollo + Radio + Salva + Salva con nome + Carica + Elimina + Predefiniti */
@@ -156,10 +157,6 @@ static const uint8_t k_default_ids[N_WHEELS][3] = {
     {0x00, 0x00, 0x04},
 };
 
-static uint8_t g_id[N_WHEELS][ID_MAX]; /* ID in uso (RX e TX), big-endian; 3 byte = [3] a zero */
-static char g_car_name[CAR_NAME_LEN + 1]; /* auto attiva ("" = nessuna) */
-static uint8_t g_proto = PROTO_NATIVE;    /* protocollo dell'auto */
-static uint8_t g_radio = 3U;              /* profilo radio 0..5, RADIO_AUTO (solo protocolli non nativi) */
 
 /* Dati TX dei protocolli non nativi: payload catturato in PAIR (patchato dal builder) */
 typedef struct {
@@ -191,7 +188,6 @@ static const TxSensor k_tx_default[N_WHEELS] = {
     {0x36, 0x09, 0xBD, KPA_REAR_DEFAULT, 25, false, false, {0}},
     {0x36, 0x09, 0xBD, KPA_REAR_DEFAULT, 25, false, false, {0}},
 };
-static TxSensor g_tx[N_WHEELS];
 
 /* Istantanea dei parametri dell'auto (per il "*" di modifiche non salvate). */
 typedef struct {
@@ -206,7 +202,6 @@ typedef struct {
     uint8_t tf[N_WHEELS];
     uint8_t tfv[N_WHEELS];
 } CfgSnap;
-static CfgSnap g_saved;
 
 /* ---- dati RX di ogni ruota ---------------------------------------------- */
 typedef struct {
@@ -215,7 +210,35 @@ typedef struct {
     int16_t temp; /* gradi C */
     uint32_t last_tick;
 } RxSensor;
-static RxSensor g_rx[N_WHEELS];
+
+/* Stato "dell'auto" condiviso fra le schermate. Si legge e si scrive SOLO con
+ * g_lock preso (il thread GUI lo legge in draw_cb); il thread di scansione dei
+ * profili non lo tocca mai: lavora su una copia (ScanJob) e il ciclo principale
+ * ne integra il risultato. */
+typedef struct {
+    uint8_t id[N_WHEELS][ID_MAX]; /* ID in uso (RX e TX), big-endian; 3 byte = [3] a zero */
+    char car_name[CAR_NAME_LEN + 1]; /* auto attiva ("" = nessuna) */
+    uint8_t proto; /* protocollo dell'auto */
+    uint8_t radio; /* profilo radio 0..5, RADIO_AUTO (solo protocolli non nativi) */
+    TxSensor tx[N_WHEELS];
+    CfgSnap saved; /* ultima configurazione salvata (per rilevare modifiche) */
+    RxSensor rx[N_WHEELS];
+} Garage;
+
+static Garage G = {.proto = PROTO_NATIVE, .radio = 3U};
+
+/* Blocco condiviso con draw_cb. ATTENZIONE: non chiamare view_port_update() con il
+ * lock preso (il thread GUI tiene il mutex del viewport mentre disegna e aspetta
+ * il nostro lock: deadlock). Usare ui_refresh(). */
+static FuriMutex* g_lock = NULL;
+
+static inline void state_lock(void) {
+    furi_check(furi_mutex_acquire(g_lock, FuriWaitForever) == FuriStatusOk);
+}
+
+static inline void state_unlock(void) {
+    furi_check(furi_mutex_release(g_lock) == FuriStatusOk);
+}
 
 /* Preset CC1101 (2-FSK async) da capture .sub di sensori reali: coppie registro/valore,
  * terminatore 00 00, poi PATABLE da 8 byte. */
@@ -278,103 +301,8 @@ static const NotificationSequence* const k_flash_seq[N_FLASH_COLORS] = {
 };
 
 /* ------------------------------------------------------------------------ */
-/* BEGIN DECODER                                                              */
+/* Codec nativo Nissan/Renault: vedi native_codec.c (CRC, kPa, decoder, impulsi TX) */
 /* ------------------------------------------------------------------------ */
-
-static uint8_t crc8_07(const uint8_t* d, size_t n) {
-    uint8_t c = 0;
-    for(size_t i = 0; i < n; i++) {
-        c ^= d[i];
-        for(int b = 0; b < 8; b++) {
-            c = (c & 0x80) ? (uint8_t)((c << 1) ^ 0x07) : (uint8_t)(c << 1);
-        }
-    }
-    return c;
-}
-
-/* codice grezzo -> kPa (1 unita' = 0.75 kPa) */
-static uint16_t raw_to_kpa(uint16_t raw) {
-    return (uint16_t)(((uint32_t)raw * 3U + 2U) / 4U);
-}
-
-/* kPa -> codice grezzo */
-static uint16_t kpa_to_raw(uint16_t kpa) {
-    return (uint16_t)(((uint32_t)kpa * 4U + 1U) / 3U);
-}
-
-typedef struct {
-    uint32_t reg; /* registro a scorrimento degli ultimi simboli */
-    bool in_data;
-    bool invert;
-    uint8_t half;  /* 0 = attendo 1o simbolo della coppia, 1 = attendo il 2o */
-    uint8_t first; /* 1o simbolo della coppia */
-    uint8_t nbits;
-    uint8_t frame[FRAME_LEN];
-} Decoder;
-
-static void dec_reset(Decoder* d) {
-    d->reg = 0;
-    d->in_data = false;
-    d->half = 0;
-    d->nbits = 0;
-}
-
-/* Un simbolo (mezzo bit da 50 us). Ritorna true a frame completo (72 bit). */
-static bool dec_symbol(Decoder* d, uint8_t sym) {
-    if(!d->in_data) {
-        d->reg = (d->reg << 1U) | sym;
-        uint32_t tail = d->reg & 0xFFFU;
-        if(tail == SYNC_NORMAL || tail == SYNC_INVERTED) {
-            d->invert = (tail == SYNC_INVERTED);
-            d->in_data = true;
-            d->half = 0;
-            d->nbits = 0;
-            memset(d->frame, 0, FRAME_LEN);
-        }
-        return false;
-    }
-
-    if(d->half == 0U) {
-        d->first = sym;
-        d->half = 1;
-        return false;
-    }
-
-    d->half = 0;
-    if(d->first == sym) { /* Manchester non valido: torna a cercare il preambolo */
-        dec_reset(d);
-        return false;
-    }
-
-    uint8_t bit = (uint8_t)(d->first ^ (d->invert ? 1U : 0U)); /* "10" = 1 */
-    if(bit) d->frame[d->nbits >> 3] |= (uint8_t)(0x80U >> (d->nbits & 7U));
-    d->nbits++;
-
-    if(d->nbits >= FRAME_LEN * 8U) {
-        d->in_data = false;
-        d->reg = 0;
-        return true;
-    }
-    return false;
-}
-
-/* Un impulso (livello + durata in us). Ritorna true a frame completo. */
-static bool dec_pulse(Decoder* d, bool level, uint32_t dur_us) {
-    uint32_t n = (dur_us + TE_US / 2U) / TE_US; /* durata in simboli */
-    if(n == 0U) { /* glitch */
-        dec_reset(d);
-        return false;
-    }
-    /* Un impulso lungo (es. la pausa dopo il frame) contiene al piu' 2 simboli
-     * ancora validi: li passo al decoder, poi azzero. */
-    uint32_t k = (n > 2U) ? 2U : n;
-    bool done = false;
-    for(uint32_t i = 0; i < k && !done; i++) {
-        done = dec_symbol(d, level ? 1U : 0U);
-    }
-    if(n > 2U && !done) dec_reset(d);
-    return done;
-}
 
 /* ------------------------------------------------------------------------ */
 /* END DECODER                                                                */
@@ -421,7 +349,7 @@ typedef struct {
     /* RX */
     bool rx_active;
     FuriStreamBuffer* rxbuf;
-    Decoder dec;
+    NativeDecoder dec;
     uint8_t rx_sel; /* 0..3 ruota */
     uint32_t frames_ok;
     uint32_t frames_other;
@@ -437,7 +365,11 @@ typedef struct {
     uint8_t tx_sel; /* 0..3 ruota, 4 = RESET */
     bool sending;
     char tx_msg[20];
-    FuriThread* scan_thread; /* scansione profili .tpms in background (NULL = ferma) */
+    bool lf_active; /* impulso LF in corso (PAIR) */
+    uint32_t frames_fixed; /* frame con 1 bit errato recuperati (vedi native_frame_recover) */
+    float rssi_peak;       /* RSSI con tenuta del picco, dBm (indicatore per orientare l'antenna) */
+    bool utd_fail;  /* memoria insufficiente per i protocolli di TPMS-Editor */
+    int8_t swallow_key; /* tasto di cui ignorare gli eventi fino al rilascio (-1 = nessuno) */
 
     /* Impostazioni */
     uint8_t set_sel;
@@ -487,17 +419,17 @@ static TpmsEncoderKind proto_kind_of(uint8_t p) {
 }
 
 static TpmsEncoderKind proto_kind(void) {
-    return proto_kind_of(g_proto);
+    return proto_kind_of(G.proto);
 }
 
 static bool proto_is_native(void) {
-    return g_proto == PROTO_NATIVE;
+    return G.proto == PROTO_NATIVE;
 }
 
 /* byte di ID: Nissan/Renault 3, AUTO 4 (segnaposto), gli altri come da decoder */
 static uint8_t proto_id_len(void) {
-    if(g_proto == PROTO_NATIVE) return 3U;
-    if(g_proto == PROTO_AUTO) return 4U;
+    if(G.proto == PROTO_NATIVE) return 3U;
+    if(G.proto == PROTO_AUTO) return 4U;
     return utd_kind_id_len(proto_kind());
 }
 
@@ -513,7 +445,7 @@ static uint8_t proto_default_radio(uint8_t p) {
 
 /* profilo radio da usare in trasmissione */
 static uint8_t tx_profile(void) {
-    if(g_radio < UTD_PROFILES) return g_radio;
+    if(G.radio < UTD_PROFILES) return G.radio;
     TpmsEncoderKind k = proto_kind();
     return (k == TpmsEncoderNone) ? 3U : utd_kind_default_profile(k);
 }
@@ -533,10 +465,10 @@ static void proto_label(uint8_t p, char* out, size_t n) {
 static void radio_label(char* out, size_t n) {
     if(proto_is_native()) {
         snprintf(out, n, "433 FSK (fix)");
-    } else if(g_radio >= UTD_PROFILES) {
+    } else if(G.radio >= UTD_PROFILES) {
         snprintf(out, n, "AUTO");
     } else {
-        snprintf(out, n, "%s", utd_profile_name(g_radio));
+        snprintf(out, n, "%s", utd_profile_name(G.radio));
     }
 }
 
@@ -579,16 +511,16 @@ static uint8_t id_digits(void) {
 /* Assegna un nuovo ID a una ruota: i dati TX tornano provvisori (poi si
  * rileggono i profili), i dati RX ricevuti con il vecchio ID vengono azzerati. */
 static void wheel_set_id(uint8_t i, const uint8_t* id) {
-    memcpy(g_id[i], id, ID_MAX);
-    uint16_t kpa = g_tx[i].kpa;
-    g_tx[i] = k_tx_default[i];
-    g_tx[i].kpa = kpa;
-    memset(&g_rx[i], 0, sizeof(RxSensor));
+    memcpy(G.id[i], id, ID_MAX);
+    uint16_t kpa = G.tx[i].kpa;
+    G.tx[i] = k_tx_default[i];
+    G.tx[i].kpa = kpa;
+    memset(&G.rx[i], 0, sizeof(RxSensor));
 }
 
 static bool id_in_use(const uint8_t* id, uint8_t except) {
     for(uint8_t i = 0; i < N_WHEELS; i++) {
-        if(i != except && memcmp(g_id[i], id, ID_MAX) == 0) return true;
+        if(i != except && memcmp(G.id[i], id, ID_MAX) == 0) return true;
     }
     return false;
 }
@@ -603,10 +535,10 @@ static void wheel_apply(
     uint8_t b7,
     uint16_t kpa,
     int8_t temp) {
-    memcpy(g_id[i], id, 3);
-    g_id[i][3] = 0;
-    memset(&g_rx[i], 0, sizeof(RxSensor));
-    TxSensor* s = &g_tx[i];
+    memcpy(G.id[i], id, 3);
+    G.id[i][3] = 0;
+    memset(&G.rx[i], 0, sizeof(RxSensor));
+    TxSensor* s = &G.tx[i];
     memset(&s->gp, 0, sizeof(GenPayload));
     s->flags6 = (uint8_t)(flags6 & 0x3FU);
     s->b6 = b6;
@@ -624,9 +556,9 @@ static void wheel_apply_gen(
     const GenPayload* gp,
     uint16_t kpa,
     int8_t temp) {
-    memcpy(g_id[i], id, ID_MAX);
-    memset(&g_rx[i], 0, sizeof(RxSensor));
-    TxSensor* s = &g_tx[i];
+    memcpy(G.id[i], id, ID_MAX);
+    memset(&G.rx[i], 0, sizeof(RxSensor));
+    TxSensor* s = &G.tx[i];
     s->flags6 = 0;
     s->b6 = 0;
     s->b7 = 0;
@@ -644,16 +576,16 @@ static void wheel_apply_gen(
 /* Parametri di ogni ruota che finiscono nel file dell'auto. */
 static void cfg_snapshot(CfgSnap* out) {
     memset(out, 0, sizeof(*out));
-    out->proto = g_proto;
-    out->radio = g_radio;
+    out->proto = G.proto;
+    out->radio = G.radio;
     for(uint8_t i = 0; i < N_WHEELS; i++) {
-        memcpy(out->id[i], g_id[i], ID_MAX);
+        memcpy(out->id[i], G.id[i], ID_MAX);
         if(proto_is_native()) {
-            out->nat[i][0] = g_tx[i].flags6;
-            out->nat[i][1] = g_tx[i].b6;
-            out->nat[i][2] = g_tx[i].b7;
+            out->nat[i][0] = G.tx[i].flags6;
+            out->nat[i][1] = G.tx[i].b6;
+            out->nat[i][2] = G.tx[i].b7;
         } else {
-            const GenPayload* gp = &g_tx[i].gp;
+            const GenPayload* gp = &G.tx[i].gp;
             out->gflags[i] = gp->flags;
             memcpy(out->raw[i], gp->raw, UTD_RAW_MAX);
             out->raw_size[i] = gp->raw_valid ? gp->raw_size : 0U;
@@ -667,7 +599,7 @@ static void cfg_snapshot(CfgSnap* out) {
 static bool config_dirty(void) {
     CfgSnap cur;
     cfg_snapshot(&cur);
-    return memcmp(&cur, &g_saved, sizeof(cur)) != 0;
+    return memcmp(&cur, &G.saved, sizeof(cur)) != 0;
 }
 
 static void car_path(char* out, size_t n, const char* name) {
@@ -706,8 +638,8 @@ static bool car_save(const char* name) {
     int32_t temp[N_WHEELS];
     uint32_t kpa[N_WHEELS];
     for(uint8_t i = 0; i < N_WHEELS; i++) {
-        temp[i] = g_tx[i].temp;
-        kpa[i] = g_tx[i].kpa;
+        temp[i] = G.tx[i].temp;
+        kpa[i] = G.tx[i].kpa;
     }
 
     Storage* st = furi_record_open(RECORD_STORAGE);
@@ -715,12 +647,13 @@ static bool car_save(const char* name) {
     storage_simply_mkdir(st, CONFIG_DIR);
     storage_simply_mkdir(st, CARS_DIR);
 
-    FlipperFormat* ff = flipper_format_file_alloc(st);
-    bool ok = flipper_format_file_open_always(ff, path);
+    SafeFile sf;
+    bool ok = safefile_begin(&sf, st, path); /* scrive su <path>.tmp, vedi safe_file.h */
     if(ok) {
+        FlipperFormat* ff = safefile_ff(&sf);
         char pn[40];
-        proto_file_name(g_proto, pn, sizeof(pn));
-        uint32_t radio = g_radio;
+        proto_file_name(G.proto, pn, sizeof(pn));
+        uint32_t radio = G.radio;
         ok = flipper_format_write_header_cstr(ff, CAR_FILETYPE, CAR_VERSION);
         ok = ok && flipper_format_write_string_cstr(ff, "Protocol", pn);
         ok = ok && flipper_format_write_uint32(ff, "Radio", &radio, 1);
@@ -729,10 +662,10 @@ static bool car_save(const char* name) {
             /* formato identico a quello della vecchia app: ID(3) + flag + stato 1 + stato 2 */
             for(uint8_t i = 0; ok && i < N_WHEELS; i++) {
                 uint8_t d[CAR_WHEEL_BYTES];
-                memcpy(d, g_id[i], 3);
-                d[3] = g_tx[i].flags6;
-                d[4] = g_tx[i].b6;
-                d[5] = g_tx[i].b7;
+                memcpy(d, G.id[i], 3);
+                d[3] = G.tx[i].flags6;
+                d[4] = G.tx[i].b6;
+                d[5] = G.tx[i].b7;
                 ok = flipper_format_write_hex(ff, k_cfg_keys[i], d, CAR_WHEEL_BYTES);
             }
         } else {
@@ -741,31 +674,30 @@ static bool car_save(const char* name) {
             uint32_t rbits[N_WHEELS];
             uint32_t tfv[N_WHEELS];
             for(uint8_t i = 0; i < N_WHEELS; i++) {
-                const GenPayload* gp = &g_tx[i].gp;
+                const GenPayload* gp = &G.tx[i].gp;
                 flags[i] = gp->flags;
                 rsz[i] = gp->raw_valid ? gp->raw_size : 0U;
                 rbits[i] = gp->raw_bits;
                 tfv[i] = ((uint32_t)gp->temp_f) | (gp->temp_f_valid ? 0x100UL : 0UL);
             }
             for(uint8_t i = 0; ok && i < N_WHEELS; i++) {
-                ok = flipper_format_write_hex(ff, k_cfg_keys[i], g_id[i], ID_MAX);
+                ok = flipper_format_write_hex(ff, k_cfg_keys[i], G.id[i], ID_MAX);
             }
             ok = ok && flipper_format_write_uint32(ff, "FLAGS", flags, N_WHEELS);
             ok = ok && flipper_format_write_uint32(ff, "RAWSZ", rsz, N_WHEELS);
             ok = ok && flipper_format_write_uint32(ff, "RAWBITS", rbits, N_WHEELS);
             ok = ok && flipper_format_write_uint32(ff, "TFV", tfv, N_WHEELS);
             for(uint8_t i = 0; ok && i < N_WHEELS; i++) {
-                ok = flipper_format_write_hex(ff, k_gen_raw_keys[i], g_tx[i].gp.raw, UTD_RAW_MAX);
+                ok = flipper_format_write_hex(ff, k_gen_raw_keys[i], G.tx[i].gp.raw, UTD_RAW_MAX);
             }
         }
         ok = ok && flipper_format_write_int32(ff, "TEMP", temp, N_WHEELS);
         ok = ok && flipper_format_write_uint32(ff, "KPA", kpa, N_WHEELS);
-        flipper_format_file_close(ff);
+        ok = safefile_commit(&sf, ok); /* il vecchio file resta valido finche' il nuovo non e' completo */
     }
-    flipper_format_free(ff);
     furi_record_close(RECORD_STORAGE);
 
-    if(ok) cfg_snapshot(&g_saved);
+    if(ok) cfg_snapshot(&G.saved);
     return ok;
 }
 
@@ -862,11 +794,11 @@ static bool car_load(const char* name) {
     }
     if(!ok) return false;
 
-    g_proto = proto;
-    g_radio = (radio <= RADIO_AUTO && (proto != PROTO_NATIVE || radio == 3U)) ?
+    G.proto = proto;
+    G.radio = (radio <= RADIO_AUTO && (proto != PROTO_NATIVE || radio == 3U)) ?
                   (uint8_t)radio :
                   proto_default_radio(proto);
-    if(proto == PROTO_NATIVE) g_radio = 3U;
+    if(proto == PROTO_NATIVE) G.radio = 3U;
 
     uint16_t kmax = kpa_max();
     for(uint8_t i = 0; i < N_WHEELS; i++) {
@@ -879,33 +811,32 @@ static bool car_load(const char* name) {
             wheel_apply_gen(i, d[i], &gp[i], k, t);
         }
     }
-    snprintf(g_car_name, sizeof(g_car_name), "%s", name);
-    cfg_snapshot(&g_saved);
+    snprintf(G.car_name, sizeof(G.car_name), "%s", name);
+    cfg_snapshot(&G.saved);
     return true;
 }
 
 /* config.txt: ricorda l'auto usata per ultima. */
 static void active_save(void) {
-    if(!g_car_name[0]) return;
+    if(!G.car_name[0]) return;
     Storage* st = furi_record_open(RECORD_STORAGE);
     storage_simply_mkdir(st, EXT_PATH("apps_data"));
     storage_simply_mkdir(st, CONFIG_DIR);
 
-    FlipperFormat* ff = flipper_format_file_alloc(st);
-    if(flipper_format_file_open_always(ff, CONFIG_PATH)) {
-        if(flipper_format_write_header_cstr(ff, CONFIG_FILETYPE, CONFIG_VERSION)) {
-            flipper_format_write_string_cstr(ff, "Car", g_car_name);
-        }
-        flipper_format_file_close(ff);
+    SafeFile sf;
+    if(safefile_begin(&sf, st, CONFIG_PATH)) {
+        FlipperFormat* ff = safefile_ff(&sf);
+        bool ok = flipper_format_write_header_cstr(ff, CONFIG_FILETYPE, CONFIG_VERSION) &&
+                  flipper_format_write_string_cstr(ff, "Car", G.car_name);
+        safefile_commit(&sf, ok);
     }
-    flipper_format_free(ff);
     furi_record_close(RECORD_STORAGE);
 }
 
 /* config.txt: dimentica l'auto attiva (usata quando la si elimina). */
 static void active_clear(void) {
     Storage* st = furi_record_open(RECORD_STORAGE);
-    storage_simply_remove(st, CONFIG_PATH);
+    safefile_remove(st, CONFIG_PATH);
     furi_record_close(RECORD_STORAGE);
 }
 
@@ -985,9 +916,9 @@ static void active_load(void) {
         }
         if(ok) {
             for(uint8_t i = 0; i < N_WHEELS; i++) {
-                if(memcmp(g_id[i], tmp[i], ID_MAX) != 0) wheel_set_id(i, tmp[i]);
+                if(memcmp(G.id[i], tmp[i], ID_MAX) != 0) wheel_set_id(i, tmp[i]);
             }
-            cfg_snapshot(&g_saved);
+            cfg_snapshot(&G.saved);
         }
     }
 }
@@ -1030,7 +961,7 @@ static void car_delete(const char* name) {
     char path[96];
     car_path(path, sizeof(path), name);
     Storage* st = furi_record_open(RECORD_STORAGE);
-    storage_simply_remove(st, path);
+    safefile_remove(st, path);
     furi_record_close(RECORD_STORAGE);
 }
 
@@ -1048,7 +979,7 @@ static void car_cycle(App* app, int dir) {
     int n = (int)app->cars_n;
     int cur = -1;
     for(int i = 0; i < n; i++) {
-        if(strcmp(app->cars[i], g_car_name) == 0) cur = i;
+        if(strcmp(app->cars[i], G.car_name) == 0) cur = i;
     }
     int next = (cur < 0) ? ((dir > 0) ? 0 : (n - 1)) : ((cur + dir + n) % n);
     car_activate(app->cars[next]);
@@ -1058,7 +989,7 @@ static void ids_reset_default(void) {
     for(uint8_t i = 0; i < N_WHEELS; i++) {
         uint8_t id[ID_MAX];
         default_id(i, proto_is_native(), id);
-        if(memcmp(g_id[i], id, ID_MAX) != 0) wheel_set_id(i, id);
+        if(memcmp(G.id[i], id, ID_MAX) != 0) wheel_set_id(i, id);
     }
 }
 
@@ -1066,16 +997,16 @@ static void ids_reset_default(void) {
  * vanno riaccoppiate con PAIR o digitate), il profilo radio diventa quello
  * predefinito del protocollo. */
 static void proto_set(uint8_t p) {
-    g_proto = p;
-    g_radio = proto_default_radio(p);
+    G.proto = p;
+    G.radio = proto_default_radio(p);
     for(uint8_t i = 0; i < N_WHEELS; i++) {
         uint8_t id[ID_MAX];
         default_id(i, proto_is_native(), id);
-        memcpy(g_id[i], id, ID_MAX);
-        memset(&g_rx[i], 0, sizeof(RxSensor));
-        uint16_t kpa = g_tx[i].kpa;
-        g_tx[i] = k_tx_default[i];
-        g_tx[i].kpa = kpa;
+        memcpy(G.id[i], id, ID_MAX);
+        memset(&G.rx[i], 0, sizeof(RxSensor));
+        uint16_t kpa = G.tx[i].kpa;
+        G.tx[i] = k_tx_default[i];
+        G.tx[i].kpa = kpa;
     }
 }
 
@@ -1132,7 +1063,7 @@ static void pair_auto_assign(App* app, PairSensor* p) {
 
 /* Frame ricevuto in PAIR: ogni ID nuovo finisce in lista, poi si aggiorna. */
 static bool pair_handle_frame(App* app, const uint8_t* f) {
-    if(crc8_07(f, 8U) != f[8]) {
+    if(!native_frame_crc_ok(f)) {
         app->frames_crc++;
         return false;
     }
@@ -1157,7 +1088,7 @@ static bool pair_handle_frame(App* app, const uint8_t* f) {
     p->flags6 = (uint8_t)(f[0] >> 2);
     p->b6 = f[6];
     p->b7 = f[7];
-    p->kpa = raw_to_kpa(raw);
+    p->kpa = native_raw_to_kpa(raw);
     p->temp = (int16_t)((int)f[2] - 30);
     return true;
 }
@@ -1200,8 +1131,8 @@ static void pair_commit(const App* app) {
         }
     }
     if(kind != 0U) {
-        g_proto = (uint8_t)(kind + 1U);
-        g_radio = prof;
+        G.proto = (uint8_t)(kind + 1U);
+        G.radio = prof;
     }
     for(uint8_t w = 0; w < N_WHEELS; w++) {
         for(uint8_t i = 0; i < app->pair_n; i++) {
@@ -1247,13 +1178,18 @@ static void rx_radio_start(App* app) {
 }
 
 static void rx_enter(App* app) {
+    app->utd_fail = false;
+    if(!proto_is_native() && !utd_init()) { /* idempotente: riprova se prima non c'era memoria */
+        app->utd_fail = true;
+        return; /* rx_active resta false: nulla da ascoltare */
+    }
     app->rxbuf =
         furi_stream_buffer_alloc(RX_BUF_ITEMS * sizeof(LevelDuration), sizeof(LevelDuration));
     if(proto_is_native()) {
-        dec_reset(&app->dec);
+        native_dec_reset(&app->dec);
     } else {
-        if(g_radio < UTD_PROFILES) {
-            app->rx_profile = g_radio;
+        if(G.radio < UTD_PROFILES) {
+            app->rx_profile = G.radio;
             app->rx_locked = true;
         } else { /* AUTO: ruota fra i profili finche' non decodifica qualcosa */
             app->rx_auto_n = 0;
@@ -1264,6 +1200,7 @@ static void rx_enter(App* app) {
         utd_rx_reset(utd_profile_is_ook(app->rx_profile));
     }
     rx_radio_start(app);
+    app->rssi_peak = -120.0f;
     app->rx_active = true;
 }
 
@@ -1292,21 +1229,38 @@ static void rx_hop_poll(App* app) {
 }
 
 /* Ritorna true se il frame ha CRC valido (di una tua ruota o di un altro ID). */
-static bool rx_handle_frame(App* app, const uint8_t* f) {
-    if(app->screen == ScreenPair) return pair_handle_frame(app, f);
-    if(crc8_07(f, 8U) != f[8]) {
-        app->frames_crc++;
-        return false;
+static bool rx_handle_frame(App* app, const uint8_t* frame) {
+    if(app->screen == ScreenPair) return pair_handle_frame(app, frame);
+
+    uint8_t fixed[NATIVE_FRAME_LEN];
+    memcpy(fixed, frame, sizeof(fixed));
+    const uint8_t* f = fixed;
+    if(!native_frame_crc_ok(fixed)) {
+        /* Un solo bit sbagliato si recupera, ma solo se il frame e' coerente con una
+         * tua ruota gia' letta (ID uguale, pressione/temp vicine all'ultima lettura):
+         * vedi native_codec.h per i limiti. In Pair non si fa mai: salverebbe un ID dubbio. */
+        NativeKnown known[N_WHEELS];
+        for(uint8_t i = 0; i < N_WHEELS; i++) {
+            memcpy(known[i].id, G.id[i], sizeof(known[i].id));
+            known[i].has_prev = G.rx[i].has_data;
+            known[i].prev_kpa = G.rx[i].kpa;
+            known[i].prev_temp = G.rx[i].temp;
+        }
+        if(native_frame_recover(fixed, known, N_WHEELS, NULL) < 0) {
+            app->frames_crc++;
+            return false;
+        }
+        app->frames_fixed++;
     }
 
     uint16_t raw = (uint16_t)((((uint16_t)f[0] & 3U) << 8) | f[1]);
-    uint16_t kpa = raw_to_kpa(raw);
+    uint16_t kpa = native_raw_to_kpa(raw);
     int16_t temp = (int16_t)((int)f[2] - 30);
     uint32_t now = furi_get_tick();
 
     for(uint8_t i = 0; i < N_WHEELS; i++) {
-        if(memcmp(f + 3, g_id[i], 3) == 0) {
-            RxSensor* s = &g_rx[i];
+        if(memcmp(f + 3, G.id[i], 3) == 0) {
+            RxSensor* s = &G.rx[i];
             s->has_data = true;
             s->kpa = kpa;
             s->temp = temp;
@@ -1361,7 +1315,7 @@ static bool pair_handle_generic(App* app, const UtdFrame* fr) {
 
 /* Frame decodificato da uno dei codec di TPMS-Editor (protocolli non nativi). */
 static bool rx_handle_generic(App* app, const UtdFrame* fr) {
-    if(g_proto != PROTO_AUTO && fr->kind != proto_kind()) {
+    if(G.proto != PROTO_AUTO && fr->kind != proto_kind()) {
         app->frames_other++;
         return true;
     }
@@ -1373,8 +1327,8 @@ static bool rx_handle_generic(App* app, const UtdFrame* fr) {
     uint8_t idb[ID_MAX];
     u32_to_id(fr->id, idb);
     for(uint8_t i = 0; i < N_WHEELS; i++) {
-        if(memcmp(idb, g_id[i], ID_MAX) == 0) {
-            RxSensor* s = &g_rx[i];
+        if(memcmp(idb, G.id[i], ID_MAX) == 0) {
+            RxSensor* s = &G.rx[i];
             float k = fr->kpa < 0.0f ? 0.0f : fr->kpa;
             s->has_data = true;
             s->kpa = (uint16_t)(k + 0.5f);
@@ -1396,10 +1350,11 @@ static void flash_led(App* app) {
 }
 
 static void rx_clear_all(App* app) {
-    memset(g_rx, 0, sizeof(g_rx));
+    memset(G.rx, 0, sizeof(G.rx));
     app->frames_ok = 0;
     app->frames_other = 0;
     app->frames_crc = 0;
+    app->frames_fixed = 0;
 }
 
 /* Svuota gli impulsi ricevuti e decodifica. Ritorna true se e' arrivato un frame. */
@@ -1413,7 +1368,7 @@ static bool rx_poll(App* app) {
               sizeof(LevelDuration)) {
         guard++;
         if(native) {
-            if(dec_pulse(&app->dec, level_duration_get_level(ld), level_duration_get_duration(ld))) {
+            if(native_dec_pulse(&app->dec, level_duration_get_level(ld), level_duration_get_duration(ld))) {
                 if(rx_handle_frame(app, app->dec.frame)) flash_led(app);
                 got = true;
             }
@@ -1437,41 +1392,65 @@ static bool rx_poll(App* app) {
 /* ------------------------------------------------------------------------ */
 
 static void build_frame(uint8_t idx, uint8_t* d) {
-    const TxSensor* s = &g_tx[idx];
-    uint16_t p = kpa_to_raw(s->kpa);
-    d[0] = (uint8_t)((s->flags6 << 2) | ((p >> 8) & 3));
-    d[1] = (uint8_t)(p & 0xFF);
-    d[2] = (uint8_t)(s->temp + 30);
-    memcpy(&d[3], g_id[idx], 3);
-    d[6] = s->b6;
-    d[7] = s->b7;
-    d[8] = crc8_07(d, 8);
+    const TxSensor* s = &G.tx[idx];
+    NativeFrameParams fp = {
+        .flags6 = s->flags6, .b6 = s->b6, .b7 = s->b7, .kpa = s->kpa, .temp = s->temp};
+    memcpy(fp.id, G.id[idx], sizeof(fp.id));
+    native_build_frame(&fp, d);
 }
 
-/* ---- lettura profili .tpms: flag, byte di stato e temperatura ---------- */
+/* ---- lettura profili .tpms: flag, byte di stato e temperatura ------------
+ *
+ * La scansione gira in un thread a parte ma lavora solo su ScanJob (una copia
+ * degli ID da cercare + i risultati). Il thread non tocca mai G: quando ha
+ * finito, il ciclo principale integra i risultati (scan_job_apply). Cosi' non ci
+ * sono accessi concorrenti anche se l'utente cambia ID o auto durante la lettura. */
+
+typedef struct {
+    bool found;
+    uint8_t flags6;
+    int8_t temp;
+    uint8_t b6;
+    uint8_t b7;
+} ScanHit;
+
+typedef struct {
+    uint8_t want_id[N_WHEELS][ID_MAX]; /* ID cercati (copia) */
+    bool skip[N_WHEELS];               /* ruote gia' "fisse": non si cercano */
+    ScanHit hit[N_WHEELS];
+    uint8_t resolved; /* ruote saltate + trovate */
+} ScanJob;
 
 static uint8_t g_profiles_loaded = 0;
+static ScanJob g_job;
+static FuriThread* g_scan_thread = NULL; /* NULL = nessuna scansione in background */
 static volatile bool g_scan_abort = false;
 
-static void try_profile(Storage* st, const char* path) {
+/* Cache: se l'ultima scansione ha trovato tutte e 4 le ruote e gli ID non sono
+ * cambiati, non c'e' nulla da cercare e la scansione si salta. */
+static uint8_t g_scan_ids[N_WHEELS][ID_MAX];
+static bool g_scan_full = false;
+
+static void try_profile(Storage* st, const char* path, ScanJob* job) {
     FlipperFormat* ff = flipper_format_file_alloc(st);
     if(flipper_format_file_open_existing(ff, path)) {
         uint32_t size = 0;
-        uint8_t raw[FRAME_LEN] = {0};
+        uint8_t raw[NATIVE_FRAME_LEN] = {0};
         bool ok = flipper_format_rewind(ff) &&
-                  flipper_format_read_uint32(ff, "RawPayloadSize", &size, 1) && size == FRAME_LEN;
+                  flipper_format_read_uint32(ff, "RawPayloadSize", &size, 1) &&
+                  size == NATIVE_FRAME_LEN;
         ok = ok && flipper_format_rewind(ff) &&
-             flipper_format_read_hex(ff, "RawPayload", raw, FRAME_LEN);
-        if(ok && crc8_07(raw, 8) == raw[8]) {
+             flipper_format_read_hex(ff, "RawPayload", raw, NATIVE_FRAME_LEN);
+        if(ok && native_frame_crc_ok(raw)) {
             for(uint8_t i = 0; i < N_WHEELS; i++) {
-                TxSensor* s = &g_tx[i];
-                if(!s->from_profile && memcmp(raw + 3, g_id[i], 3) == 0) {
-                    s->flags6 = raw[0] >> 2;
-                    s->temp = (int8_t)((int)raw[2] - 30);
-                    s->b6 = raw[6];
-                    s->b7 = raw[7];
-                    s->from_profile = true;
-                    g_profiles_loaded++;
+                ScanHit* h = &job->hit[i];
+                if(!job->skip[i] && !h->found && memcmp(raw + 3, job->want_id[i], 3) == 0) {
+                    h->flags6 = raw[0] >> 2;
+                    h->temp = (int8_t)((int)raw[2] - 30);
+                    h->b6 = raw[6];
+                    h->b7 = raw[7];
+                    h->found = true;
+                    job->resolved++;
                 }
             }
         }
@@ -1480,21 +1459,21 @@ static void try_profile(Storage* st, const char* path) {
     flipper_format_free(ff);
 }
 
-static void scan_dir(Storage* st, const char* dir_path, uint8_t depth) {
+static void scan_dir(Storage* st, const char* dir_path, uint8_t depth, ScanJob* job) {
     File* dir = storage_file_alloc(st);
     if(storage_dir_open(dir, dir_path)) {
         FileInfo info;
         char name[48];
         /* esce appena tutte e 4 le ruote hanno i loro dati, o se l'app sta chiudendo */
-        while(!g_scan_abort && g_profiles_loaded < N_WHEELS &&
+        while(!g_scan_abort && job->resolved < N_WHEELS &&
               storage_dir_read(dir, &info, name, sizeof(name))) {
             char full[120];
             snprintf(full, sizeof(full), "%s/%s", dir_path, name);
             if(file_info_is_dir(&info)) {
-                if(depth < 3) scan_dir(st, full, depth + 1);
+                if(depth < 3) scan_dir(st, full, depth + 1, job);
             } else {
                 size_t l = strlen(name);
-                if(l > 5 && strcmp(name + l - 5, ".tpms") == 0) try_profile(st, full);
+                if(l > 5 && strcmp(name + l - 5, ".tpms") == 0) try_profile(st, full, job);
             }
         }
     }
@@ -1502,34 +1481,51 @@ static void scan_dir(Storage* st, const char* dir_path, uint8_t depth) {
     storage_file_free(dir);
 }
 
-/* Cache: se l'ultima scansione ha trovato tutte e 4 le ruote e gli ID non sono
- * cambiati, non c'e' nulla da cercare e la scansione si salta. */
-static uint8_t g_scan_ids[N_WHEELS][ID_MAX];
-static bool g_scan_full = false;
-
-static volatile bool g_scan_running = false;
-
-static void profiles_scan_body(void) {
-    g_profiles_loaded = 0;
+/* Dal ciclo principale (lock preso): copia ID e ruote fisse dentro il job. */
+static void scan_job_prepare(void) {
+    memset(&g_job, 0, sizeof(g_job));
+    memcpy(g_job.want_id, G.id, sizeof(G.id));
     for(uint8_t i = 0; i < N_WHEELS; i++) {
-        g_tx[i].from_profile = g_tx[i].locked;
-        if(g_tx[i].locked) g_profiles_loaded++;
+        g_job.skip[i] = G.tx[i].locked;
+        if(g_job.skip[i]) g_job.resolved++;
     }
-    if(g_profiles_loaded < N_WHEELS) {
-        Storage* st = furi_record_open(RECORD_STORAGE);
-        scan_dir(st, PROFILE_ROOT, 0);
-        furi_record_close(RECORD_STORAGE);
+}
+
+/* Lettura dei file: non usa G, quindi puo' girare senza lock. */
+static void scan_job_run(void) {
+    if(g_job.resolved >= N_WHEELS) return;
+    Storage* st = furi_record_open(RECORD_STORAGE);
+    scan_dir(st, PROFILE_ROOT, 0, &g_job);
+    furi_record_close(RECORD_STORAGE);
+}
+
+/* Dal ciclo principale: integra i risultati. Una ruota riceve i dati solo se e'
+ * ancora "non fissa" e il suo ID e' ancora quello cercato. */
+static void scan_job_apply(bool completed) {
+    uint8_t loaded = 0;
+    for(uint8_t i = 0; i < N_WHEELS; i++) {
+        TxSensor* t = &G.tx[i];
+        t->from_profile = t->locked;
+        const ScanHit* h = &g_job.hit[i];
+        if(!t->locked && h->found && memcmp(G.id[i], g_job.want_id[i], ID_MAX) == 0) {
+            t->flags6 = h->flags6;
+            t->temp = h->temp;
+            t->b6 = h->b6;
+            t->b7 = h->b7;
+            t->from_profile = true;
+        }
+        if(t->from_profile) loaded++;
     }
-    if(!g_scan_abort) {
-        g_scan_full = (g_profiles_loaded >= N_WHEELS);
-        memcpy(g_scan_ids, g_id, sizeof(g_id));
+    g_profiles_loaded = loaded;
+    if(completed) {
+        g_scan_full = (loaded >= N_WHEELS);
+        memcpy(g_scan_ids, g_job.want_id, sizeof(g_scan_ids));
     }
 }
 
 static int32_t profiles_scan_thread(void* ctx) {
     UNUSED(ctx);
-    profiles_scan_body();
-    g_scan_running = false;
+    scan_job_run();
     return 0;
 }
 
@@ -1538,32 +1534,44 @@ static bool profiles_up_to_date(void) {
     uint8_t n = 0;
     bool all_locked = true;
     for(uint8_t i = 0; i < N_WHEELS; i++) {
-        if(g_tx[i].from_profile) n++;
-        if(!g_tx[i].locked) all_locked = false;
+        if(G.tx[i].from_profile) n++;
+        if(!G.tx[i].locked) all_locked = false;
     }
     if(all_locked) {
         g_profiles_loaded = N_WHEELS;
         return true;
     }
-    if(g_scan_full && n == N_WHEELS && memcmp(g_scan_ids, g_id, sizeof(g_id)) == 0) {
+    if(g_scan_full && n == N_WHEELS && memcmp(g_scan_ids, G.id, sizeof(G.id)) == 0) {
         g_profiles_loaded = N_WHEELS;
         return true;
     }
     return false;
 }
 
+/* Attende (e integra) l'eventuale scansione in background. */
+static void profiles_scan_wait(void) {
+    if(!g_scan_thread) return;
+    furi_thread_join(g_scan_thread);
+    furi_thread_free(g_scan_thread);
+    g_scan_thread = NULL;
+    scan_job_apply(!g_scan_abort);
+}
+
 /* Versione bloccante, per il salvataggio auto: aspetta l'eventuale scansione in
  * background e rilegge solo se serve. */
 static void profiles_rescan(void) {
     if(!proto_is_native()) return; /* i profili .tpms valgono solo per Nissan/Renault */
-    while(g_scan_running) furi_delay_ms(10);
+    profiles_scan_wait();
     if(profiles_up_to_date()) return;
-    profiles_scan_body();
+    g_scan_abort = false;
+    scan_job_prepare();
+    scan_job_run();
+    scan_job_apply(true);
 }
 
 /* Entrando in TX: la schermata si apre subito, i profili si leggono in background. */
 static void profiles_rescan_async(App* app) {
-    if(app->scan_thread) return; /* gia' in corso */
+    if(g_scan_thread) return; /* gia' in corso */
     if(!proto_is_native()) {
         app->tx_msg[0] = 0;
         return;
@@ -1573,80 +1581,41 @@ static void profiles_rescan_async(App* app) {
         return;
     }
     g_scan_abort = false;
-    g_scan_running = true;
     app->tx_msg[0] = 0;
-    app->scan_thread = furi_thread_alloc_ex("TpmsScan", 4096, profiles_scan_thread, NULL);
-    furi_thread_start(app->scan_thread);
+    scan_job_prepare();
+    g_scan_thread = furi_thread_alloc_ex("TpmsScan", 4096, profiles_scan_thread, NULL);
+    furi_thread_start(g_scan_thread);
 }
 
 /* Chiamata dal ciclo principale: chiude il thread quando ha finito. */
 static bool profiles_scan_poll(App* app) {
-    if(!app->scan_thread) return false;
-    if(furi_thread_get_state(app->scan_thread) != FuriThreadStateStopped) return false;
-    furi_thread_join(app->scan_thread);
-    furi_thread_free(app->scan_thread);
-    app->scan_thread = NULL;
+    if(!g_scan_thread) return false;
+    if(furi_thread_get_state(g_scan_thread) != FuriThreadStateStopped) return false;
+    profiles_scan_wait();
     snprintf(app->tx_msg, sizeof(app->tx_msg), "Prof. %u/4", (unsigned)g_profiles_loaded);
     return true;
 }
 
-/* Chiamata in uscita: interrompe e attende la scansione. */
-static void profiles_scan_stop(App* app) {
-    if(!app->scan_thread) return;
+/* Chiamata in uscita: interrompe e attende la scansione (senza integrare). */
+static void profiles_scan_stop(void) {
+    if(!g_scan_thread) return;
     g_scan_abort = true;
-    furi_thread_join(app->scan_thread);
-    furi_thread_free(app->scan_thread);
-    app->scan_thread = NULL;
+    furi_thread_join(g_scan_thread);
+    furi_thread_free(g_scan_thread);
+    g_scan_thread = NULL;
 }
 
 /* ---- trasmissione ------------------------------------------------------ */
 
-static LevelDuration g_pulses[MAX_PULSES];
+static NativePulse g_pulses[MAX_PULSES];
 static size_t g_n_pulses = 0;
 static size_t g_tx_idx = 0;
-
-static void push_sym(bool level, uint32_t dur) {
-    if(g_n_pulses > 0 && level_duration_get_level(g_pulses[g_n_pulses - 1]) == level) {
-        uint32_t d = level_duration_get_duration(g_pulses[g_n_pulses - 1]) + dur;
-        g_pulses[g_n_pulses - 1] = level_duration_make(level, d);
-    } else if(g_n_pulses < MAX_PULSES) {
-        g_pulses[g_n_pulses++] = level_duration_make(level, dur);
-    }
-}
-
-static void build_pulses(uint8_t idx) {
-    uint8_t d[FRAME_LEN];
-    build_frame(idx, d);
-    g_n_pulses = 0;
-
-    for(uint32_t r = 0; r < REPEATS; r++) {
-        /* preambolo: "01" x15 + "10" */
-        for(int i = 0; i < 15; i++) {
-            push_sym(false, TE_US);
-            push_sym(true, TE_US);
-        }
-        push_sym(true, TE_US);
-        push_sym(false, TE_US);
-        /* dati Manchester: 1 = "10", 0 = "01" */
-        for(size_t i = 0; i < FRAME_LEN; i++) {
-            for(int b = 7; b >= 0; b--) {
-                if((d[i] >> b) & 1) {
-                    push_sym(true, TE_US);
-                    push_sym(false, TE_US);
-                } else {
-                    push_sym(false, TE_US);
-                    push_sym(true, TE_US);
-                }
-            }
-        }
-        push_sym(false, GAP_US);
-    }
-}
 
 static LevelDuration tx_callback(void* context) {
     UNUSED(context);
     if(g_tx_idx >= g_n_pulses) return level_duration_reset();
-    return g_pulses[g_tx_idx++];
+    const NativePulse* p = &g_pulses[g_tx_idx++];
+    return level_duration_make(p->level, p->duration_us);
 }
 
 /* Protocolli non nativi: il frame lo costruisce l'encoder di TPMS-Editor.
@@ -1654,12 +1623,12 @@ static LevelDuration tx_callback(void* context) {
 static bool transmit_generic(uint8_t idx) {
     TpmsEncoderKind kind = proto_kind();
     if(kind == TpmsEncoderNone) return false;
-    const TxSensor* s = &g_tx[idx];
+    const TxSensor* s = &G.tx[idx];
 
     UtdTx t;
     memset(&t, 0, sizeof(t));
     t.kind = kind;
-    t.id = id_to_u32(g_id[idx]);
+    t.id = id_to_u32(G.id[idx]);
     t.kpa = (float)s->kpa;
     t.temp_c = s->temp;
     t.flags = s->gp.flags;
@@ -1675,65 +1644,119 @@ static bool transmit_generic(uint8_t idx) {
     return utd_transmit(&t);
 }
 
-static bool transmit_sensor(uint8_t idx) {
-    if(!proto_is_native()) return transmit_generic(idx);
-    if(!furi_hal_subghz_is_tx_allowed(FREQ_HZ)) {
-        FURI_LOG_E(TAG, "TX not allowed on this frequency/region");
+static bool transmit_native(uint8_t idx) {
+    uint8_t d[NATIVE_FRAME_LEN];
+    build_frame(idx, d);
+    bool overflow = false;
+    g_n_pulses = native_build_pulses(d, REPEATS, g_pulses, MAX_PULSES, &overflow);
+    g_tx_idx = 0;
+    if(overflow || g_n_pulses == 0U) {
+        FURI_LOG_E(TAG, "native frame does not fit in the pulse buffer");
         return false;
     }
-    build_pulses(idx);
-    g_tx_idx = 0;
+    return utd_radio_tx(FREQ_HZ, k_preset, tx_callback, NULL); /* con timeout */
+}
 
-    furi_hal_subghz_reset();
-    furi_hal_subghz_idle();
-    furi_hal_subghz_load_custom_preset(k_preset);
-    furi_hal_gpio_init(&gpio_cc1101_g0, GpioModeOutputPushPull, GpioPullNo, GpioSpeedLow);
-    furi_hal_gpio_write(&gpio_cc1101_g0, false);
-    furi_hal_subghz_set_frequency_and_path(FREQ_HZ);
+static bool transmit_sensor(uint8_t idx) {
+    return proto_is_native() ? transmit_native(idx) : transmit_generic(idx);
+}
 
-    bool ok = furi_hal_subghz_start_async_tx(tx_callback, NULL);
-    if(ok) {
-        while(!furi_hal_subghz_is_async_tx_complete()) furi_delay_ms(5);
-        furi_hal_subghz_stop_async_tx();
+/* ---- aggiornamento schermo e annullamento durante le operazioni lente ---- */
+
+/* Chiede il ridisegno. Va chiamato con il lock preso: lo rilascia per un attimo. */
+static void ui_refresh(App* app) {
+    state_unlock();
+    view_port_update(app->vp);
+    state_lock();
+}
+
+/* Ignora gli eventi di un tasto fino al suo rilascio (dopo un annullamento o un
+ * tasto lungo, per non far scattare Short/Repeat residui). true = scartare. */
+static bool swallow_event(App* app, const InputEvent* ev) {
+    if(app->swallow_key < 0 || (int8_t)ev->key != app->swallow_key) return false;
+    if(ev->type == InputTypeRelease) app->swallow_key = -1;
+    return true;
+}
+
+/* Svuota la coda tasti durante un'operazione bloccante: true se e' stato premuto
+ * Back (e da' per "consumato" quel tasto fino al rilascio). */
+static bool tx_poll_abort(App* app) {
+    InputEvent ev;
+    while(furi_message_queue_get(app->q, &ev, 0) == FuriStatusOk) {
+        if(swallow_event(app, &ev)) continue;
+        if(ev.key == InputKeyBack && ev.type == InputTypePress) {
+            app->swallow_key = (int8_t)InputKeyBack;
+            return true;
+        }
     }
-    furi_hal_subghz_sleep();
+    return false;
+}
+
+/* Attesa interrompibile con Back. false = annullato. */
+static bool tx_wait_ms(App* app, uint32_t ms) {
+    const uint32_t t0 = furi_get_tick();
+    while((furi_get_tick() - t0) < furi_ms_to_ticks(ms)) {
+        if(tx_poll_abort(app)) return false;
+        furi_delay_ms(10);
+    }
+    return true;
+}
+
+/* Invio di una ruota. Ritorna l'esito; il lock viene rilasciato durante il TX
+ * (G non cambia: il ciclo principale, l'unico che lo scrive, e' qui). */
+static bool tx_run_one(App* app, uint8_t idx) {
+    app->sending = true;
+    ui_refresh(app);
+    state_unlock();
+    bool ok = transmit_sensor(idx);
+    state_lock();
+    app->sending = false;
     return ok;
 }
 
 static void tx_send_one(App* app, uint8_t idx) {
-    if(g_proto == PROTO_AUTO) {
+    if(G.proto == PROTO_AUTO) {
         snprintf(app->tx_msg, sizeof(app->tx_msg), "Pair first");
         return;
     }
-    app->sending = true;
-    view_port_update(app->vp);
-    bool ok = transmit_sensor(idx);
-    app->sending = false;
+    bool ok = tx_run_one(app, idx);
     snprintf(app->tx_msg, sizeof(app->tx_msg), ok ? "Sent" : "TX error");
 }
 
 static void tx_send_all(App* app) {
-    if(g_proto == PROTO_AUTO) {
+    if(G.proto == PROTO_AUTO) {
         snprintf(app->tx_msg, sizeof(app->tx_msg), "Pair first");
         return;
     }
     bool ok = true;
-    for(uint8_t i = 0; i < N_WHEELS; i++) {
+    bool aborted = false;
+    for(uint8_t i = 0; i < N_WHEELS && !aborted; i++) {
+        if(tx_poll_abort(app)) {
+            aborted = true;
+            break;
+        }
         snprintf(app->tx_msg, sizeof(app->tx_msg), "TX %u/%u", (unsigned)(i + 1U), (unsigned)N_WHEELS);
-        app->sending = true;
-        view_port_update(app->vp);
-        ok = transmit_sensor(i) && ok;
-        app->sending = false;
-        furi_delay_ms(400);
+        ok = tx_run_one(app, i) && ok;
+        if(i + 1U < N_WHEELS) { /* pausa fra una ruota e l'altra, interrompibile */
+            ui_refresh(app);
+            state_unlock();
+            bool cont = tx_wait_ms(app, 400U);
+            state_lock();
+            if(!cont) aborted = true;
+        }
     }
-    snprintf(app->tx_msg, sizeof(app->tx_msg), ok ? "Sent 4/4" : "TX error");
+    if(aborted) {
+        snprintf(app->tx_msg, sizeof(app->tx_msg), "Aborted");
+    } else {
+        snprintf(app->tx_msg, sizeof(app->tx_msg), ok ? "Sent 4/4" : "TX error");
+    }
 }
 
 static void tx_do_reset(App* app) {
-    g_tx[0].kpa = KPA_FRONT_DEFAULT;
-    g_tx[1].kpa = KPA_FRONT_DEFAULT;
-    g_tx[2].kpa = KPA_REAR_DEFAULT;
-    g_tx[3].kpa = KPA_REAR_DEFAULT;
+    G.tx[0].kpa = KPA_FRONT_DEFAULT;
+    G.tx[1].kpa = KPA_FRONT_DEFAULT;
+    G.tx[2].kpa = KPA_REAR_DEFAULT;
+    G.tx[3].kpa = KPA_REAR_DEFAULT;
     tx_send_all(app);
 }
 
@@ -1812,7 +1835,7 @@ static const char* const k_menu_items[MENU_ITEMS] = {
     "Monitor", "Transmit", "Pair sensors", "Settings", "About"};
 
 static void draw_menu(Canvas* canvas, const App* app) {
-    const char* title = g_car_name[0] ? g_car_name : "UNIVERSAL TPMS";
+    const char* title = G.car_name[0] ? G.car_name : "UNIVERSAL TPMS";
     canvas_set_font(canvas, FontPrimary);
     if(canvas_string_width(canvas, title) > 108) canvas_set_font(canvas, FontSecondary);
     canvas_draw_str(canvas, 3, 9, title);
@@ -1840,12 +1863,23 @@ static void draw_about(Canvas* canvas) {
     canvas_set_font(canvas, FontPrimary);
     canvas_draw_str_aligned(canvas, 64, 10, AlignCenter, AlignCenter, "Universal TPMS");
     canvas_set_font(canvas, FontSecondary);
-    canvas_draw_str_aligned(canvas, 64, 24, AlignCenter, AlignCenter, "Dashboard 0.3.0beta");
+    canvas_draw_str_aligned(canvas, 64, 24, AlignCenter, AlignCenter, "Dashboard 0.4.0beta");
     canvas_draw_str_aligned(canvas, 64, 38, AlignCenter, AlignCenter, "created by Marcopiiit");
     canvas_draw_str_aligned(canvas, 64, 52, AlignCenter, AlignCenter, "codecs: TPMS-Editor-EN");
 }
 
 /* ---- RX ------------------------------------------------------------------ */
+
+/* Barra di segnale (picco recente): serve a trovare il punto migliore dove tenere
+ * il Flipper. -100 dBm (solo rumore) .. -50 dBm (segnale forte). */
+static void draw_rssi(Canvas* canvas, int x, int y, int w, float rssi) {
+    canvas_draw_frame(canvas, x, y, (size_t)w, 6);
+    float v = (rssi + 100.0f) / 50.0f;
+    if(v < 0.0f) v = 0.0f;
+    if(v > 1.0f) v = 1.0f;
+    int fill = (int)(v * (float)(w - 4));
+    if(fill > 0) canvas_draw_box(canvas, x + 2, y + 2, (size_t)fill, 2);
+}
 
 static void draw_rx(Canvas* canvas, const App* app) {
     char buf[32];
@@ -1853,9 +1887,17 @@ static void draw_rx(Canvas* canvas, const App* app) {
     const char* vals[N_WHEELS];
     uint32_t now = furi_get_tick();
 
+    if(app->utd_fail) { /* memoria insufficiente per i protocolli di TPMS-Editor */
+        canvas_set_font(canvas, FontPrimary);
+        canvas_draw_str_aligned(canvas, 64, 24, AlignCenter, AlignCenter, "Not enough memory");
+        canvas_set_font(canvas, FontSecondary);
+        canvas_draw_str_aligned(canvas, 64, 38, AlignCenter, AlignCenter, "for this type");
+        return;
+    }
+
     for(uint8_t i = 0; i < N_WHEELS; i++) {
-        if(g_rx[i].has_data) {
-            snprintf(vals_buf[i], sizeof(vals_buf[i]), "%u", (unsigned)g_rx[i].kpa);
+        if(G.rx[i].has_data) {
+            snprintf(vals_buf[i], sizeof(vals_buf[i]), "%u", (unsigned)G.rx[i].kpa);
         } else {
             snprintf(vals_buf[i], sizeof(vals_buf[i]), "--");
         }
@@ -1871,7 +1913,8 @@ static void draw_rx(Canvas* canvas, const App* app) {
         buf, sizeof(buf), "OK:%u altri:%u", (unsigned)app->frames_ok, (unsigned)app->frames_other);
     canvas_draw_str(canvas, 2, 55, buf);
     if(proto_is_native()) {
-        snprintf(buf, sizeof(buf), "CRC err:%u", (unsigned)app->frames_crc);
+        snprintf(
+            buf, sizeof(buf), "CRC:%u fix:%u", (unsigned)app->frames_crc, (unsigned)app->frames_fixed);
     } else if(app->last_kind != 0U) {
         snprintf(buf, sizeof(buf), "%s", utd_kind_short((TpmsEncoderKind)app->last_kind));
     } else {
@@ -1883,10 +1926,11 @@ static void draw_rx(Canvas* canvas, const App* app) {
     canvas_draw_line(canvas, 72, 2, 72, 61);
 
     /* pannello destro: dettaglio ruota selezionata */
-    const RxSensor* s = &g_rx[app->rx_sel];
+    const RxSensor* s = &G.rx[app->rx_sel];
 
     canvas_set_font(canvas, FontPrimary);
     canvas_draw_str(canvas, 76, 11, k_names[app->rx_sel]);
+    if(app->rx_active) draw_rssi(canvas, 100, 4, 24, app->rssi_peak);
 
     if(s->has_data) {
         canvas_set_font(canvas, FontBigNumbers);
@@ -1919,7 +1963,7 @@ static void draw_tx(Canvas* canvas, const App* app) {
     const char* vals[N_WHEELS];
 
     for(uint8_t i = 0; i < N_WHEELS; i++) {
-        snprintf(vals_buf[i], sizeof(vals_buf[i]), "%u", (unsigned)g_tx[i].kpa);
+        snprintf(vals_buf[i], sizeof(vals_buf[i]), "%u", (unsigned)G.tx[i].kpa);
         vals[i] = vals_buf[i];
     }
 
@@ -1942,7 +1986,7 @@ static void draw_tx(Canvas* canvas, const App* app) {
 
     /* pannello destro: dettaglio ruota selezionata */
     if(app->tx_sel < N_WHEELS) {
-        const TxSensor* s = &g_tx[app->tx_sel];
+        const TxSensor* s = &G.tx[app->tx_sel];
 
         /* pannello destro: x da 76 a 127 (solo 52 px), tutto deve starci */
         canvas_set_font(canvas, FontPrimary);
@@ -1982,7 +2026,7 @@ static void draw_tx(Canvas* canvas, const App* app) {
     canvas_set_font(canvas, FontSecondary);
     if(app->sending) {
         canvas_draw_str(canvas, 76, 63, app->tx_msg[0] ? app->tx_msg : "TX...");
-    } else if(app->scan_thread) {
+    } else if(g_scan_thread) {
         canvas_draw_str(canvas, 76, 63, "Scan...");
     } else if(app->tx_msg[0]) {
         canvas_draw_str(canvas, 76, 63, app->tx_msg);
@@ -2010,7 +2054,7 @@ static void draw_settings(Canvas* canvas, const App* app) {
         buf,
         sizeof(buf),
         "%s%s",
-        g_car_name[0] ? g_car_name : "Settings",
+        G.car_name[0] ? G.car_name : "Settings",
         config_dirty() ? "*" : "");
     canvas_draw_str(canvas, 2, 10, buf);
     canvas_set_font(canvas, FontSecondary);
@@ -2028,17 +2072,17 @@ static void draw_settings(Canvas* canvas, const App* app) {
         }
         if(r < N_WHEELS) {
             canvas_draw_str_aligned(canvas, 5, y0 + 5, AlignLeft, AlignCenter, k_names[r]);
-            id_str(g_id[r], id_first_byte(), proto_id_len(), true, buf, sizeof(buf));
+            id_str(G.id[r], id_first_byte(), proto_id_len(), true, buf, sizeof(buf));
             canvas_draw_str_aligned(canvas, 119, y0 + 5, AlignRight, AlignCenter, buf);
         } else if(r == SET_PROTO || r == SET_RADIO) {
             char val[20];
             if(r == SET_PROTO) {
-                proto_label(g_proto, val, sizeof(val));
+                proto_label(G.proto, val, sizeof(val));
             } else {
                 radio_label(val, sizeof(val));
             }
             canvas_draw_str_aligned(
-                canvas, 5, y0 + 5, AlignLeft, AlignCenter, (r == SET_PROTO) ? "Proto" : "Radio");
+                canvas, 5, y0 + 5, AlignLeft, AlignCenter, (r == SET_PROTO) ? "Type" : "Radio");
             canvas_draw_str_aligned(canvas, 119, y0 + 5, AlignRight, AlignCenter, val);
         } else {
             const char* label = "Reset defaults";
@@ -2128,7 +2172,14 @@ static void draw_pair(Canvas* canvas, const App* app) {
     canvas_set_font(canvas, FontSecondary);
     snprintf(buf, sizeof(buf), "%u found", (unsigned)app->pair_n);
     canvas_draw_str_aligned(canvas, 126, 5, AlignRight, AlignCenter, buf);
+    if(app->rx_active) draw_rssi(canvas, 62, 3, 20, app->rssi_peak);
     canvas_draw_line(canvas, 0, 12, 127, 12);
+
+    if(app->utd_fail) {
+        canvas_draw_str_aligned(canvas, 64, 27, AlignCenter, AlignCenter, "Not enough memory");
+        canvas_draw_str_aligned(canvas, 64, 39, AlignCenter, AlignCenter, "for this type");
+        return;
+    }
 
     if(app->pair_n == 0U) {
         if(proto_is_native()) {
@@ -2138,11 +2189,17 @@ static void draw_pair(Canvas* canvas, const App* app) {
                 buf,
                 sizeof(buf),
                 "%s: %s",
-                (g_radio >= UTD_PROFILES && !app->rx_locked) ? "Scan" : "Listen",
+                (G.radio >= UTD_PROFILES && !app->rx_locked) ? "Scan" : "Listen",
                 utd_profile_name(app->rx_profile));
         }
         canvas_draw_str_aligned(canvas, 64, 27, AlignCenter, AlignCenter, buf);
-        canvas_draw_str_aligned(canvas, 64, 39, AlignCenter, AlignCenter, "Wake up sensors");
+        canvas_draw_str_aligned(
+            canvas,
+            64,
+            39,
+            AlignCenter,
+            AlignCenter,
+            app->lf_active ? "LF 125 kHz..." : "Hold UP: LF wake");
     }
 
     for(uint8_t r = app->pair_scroll; r < app->pair_n && r < app->pair_scroll + PAIR_VISIBLE; r++) {
@@ -2216,7 +2273,7 @@ static void draw_cars(Canvas* canvas, const App* app) {
             canvas_set_color(canvas, ColorWhite);
         }
         canvas_draw_str_aligned(canvas, 5, y0 + 5, AlignLeft, AlignCenter, app->cars[r]);
-        if(strcmp(app->cars[r], g_car_name) == 0) {
+        if(strcmp(app->cars[r], G.car_name) == 0) {
             canvas_draw_str_aligned(canvas, 119, y0 + 5, AlignRight, AlignCenter, "*");
         }
         canvas_set_color(canvas, ColorBlack);
@@ -2261,6 +2318,7 @@ static void draw_cb(Canvas* canvas, void* ctx) {
     canvas_clear(canvas);
     canvas_set_color(canvas, ColorBlack);
 
+    state_lock(); /* il ciclo principale scrive App e G: qui si legge soltanto */
     switch(app->screen) {
     case ScreenMenu:
         draw_menu(canvas, app);
@@ -2292,6 +2350,7 @@ static void draw_cb(Canvas* canvas, void* ctx) {
     default:
         break;
     }
+    state_unlock();
 }
 
 static void input_cb(InputEvent* ev, void* ctx) {
@@ -2325,7 +2384,7 @@ static const char k_namechars[] = " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
 static void name_init(App* app, uint8_t from) {
     memset(app->name_buf, ' ', CAR_NAME_LEN);
     app->name_buf[CAR_NAME_LEN] = 0;
-    const char* src = g_car_name[0] ? g_car_name : "CAR";
+    const char* src = G.car_name[0] ? G.car_name : "CAR";
     size_t l = strlen(src);
     if(l > CAR_NAME_LEN) l = CAR_NAME_LEN;
     memcpy(app->name_buf, src, l);
@@ -2362,7 +2421,7 @@ static void name_confirm(App* app) {
 
     bool ok = car_save(name);
     if(ok) {
-        snprintf(g_car_name, sizeof(g_car_name), "%s", name);
+        snprintf(G.car_name, sizeof(G.car_name), "%s", name);
         active_save();
     }
     snprintf(app->set_msg, sizeof(app->set_msg), "%s", ok ? "Saved" : "SD card error");
@@ -2458,11 +2517,11 @@ static bool on_input_tx(App* app, const InputEvent* ev) {
     if(ev->type == InputTypeShort || ev->type == InputTypeRepeat) {
         switch(ev->key) {
         case InputKeyUp:
-            if(app->tx_sel < N_WHEELS) tx_adjust(&g_tx[app->tx_sel], step);
+            if(app->tx_sel < N_WHEELS) tx_adjust(&G.tx[app->tx_sel], step);
             app->tx_msg[0] = 0;
             break;
         case InputKeyDown:
-            if(app->tx_sel < N_WHEELS) tx_adjust(&g_tx[app->tx_sel], -step);
+            if(app->tx_sel < N_WHEELS) tx_adjust(&G.tx[app->tx_sel], -step);
             app->tx_msg[0] = 0;
             break;
         case InputKeyLeft:
@@ -2474,7 +2533,7 @@ static bool on_input_tx(App* app, const InputEvent* ev) {
             app->tx_msg[0] = 0;
             break;
         case InputKeyOk:
-            if(app->scan_thread) break; /* dati ancora in lettura */
+            if(g_scan_thread) break; /* dati ancora in lettura */
             if(ev->type == InputTypeShort) {
                 if(app->tx_sel == SEL_RESET) {
                     tx_do_reset(app);
@@ -2490,13 +2549,13 @@ static bool on_input_tx(App* app, const InputEvent* ev) {
             break;
         }
     } else if(ev->type == InputTypeLong && ev->key == InputKeyOk) {
-        if(app->scan_thread) return true;
+        if(g_scan_thread) return true;
         if(app->tx_sel == SEL_RESET) {
             tx_do_reset(app);
         } else {
             /* stessa pressione della ruota scelta su tutte le ruote, poi invio */
-            uint16_t kpa = g_tx[app->tx_sel].kpa;
-            for(uint8_t i = 0; i < N_WHEELS; i++) g_tx[i].kpa = kpa;
+            uint16_t kpa = G.tx[app->tx_sel].kpa;
+            for(uint8_t i = 0; i < N_WHEELS; i++) G.tx[i].kpa = kpa;
             tx_send_all(app);
         }
     } else {
@@ -2514,7 +2573,7 @@ static void settings_fix_scroll(App* app) {
 
 /* Protocollo precedente/successivo: ID e dati TX tornano segnaposto. */
 static void settings_cycle_proto(App* app, int dir) {
-    uint8_t p = (uint8_t)(((int)g_proto + (int)N_PROTOS + dir) % (int)N_PROTOS);
+    uint8_t p = (uint8_t)(((int)G.proto + (int)N_PROTOS + dir) % (int)N_PROTOS);
     proto_set(p);
     snprintf(app->set_msg, sizeof(app->set_msg), "Re-pair IDs");
 }
@@ -2524,7 +2583,7 @@ static void settings_cycle_radio(App* app, int dir) {
         snprintf(app->set_msg, sizeof(app->set_msg), "Fixed 433 FSK");
         return;
     }
-    g_radio = (uint8_t)(((int)g_radio + (int)N_RADIO + dir) % (int)N_RADIO);
+    G.radio = (uint8_t)(((int)G.radio + (int)N_RADIO + dir) % (int)N_RADIO);
     app->set_msg[0] = 0;
 }
 
@@ -2561,12 +2620,12 @@ static bool on_input_settings(App* app, const InputEvent* ev) {
         } else if(app->set_sel < N_WHEELS) {
             app->edit_wheel = app->set_sel;
             app->edit_pos = 0;
-            memcpy(app->edit_id, g_id[app->set_sel], ID_MAX);
+            memcpy(app->edit_id, G.id[app->set_sel], ID_MAX);
             app->edit_msg[0] = 0;
             app->screen = ScreenIdEdit;
         } else if(app->set_sel == SET_SAVE) {
-            if(g_car_name[0]) {
-                bool ok = car_save(g_car_name);
+            if(G.car_name[0]) {
+                bool ok = car_save(G.car_name);
                 if(ok) active_save();
                 snprintf(app->set_msg, sizeof(app->set_msg), "%s", ok ? "Saved" : "SD card error");
             } else {
@@ -2579,7 +2638,7 @@ static bool on_input_settings(App* app, const InputEvent* ev) {
             app->cars_delete_mode = (app->set_sel == SET_DELETE);
             app->cars_sel = 0;
             for(uint8_t i = 0; i < app->cars_n; i++) {
-                if(strcmp(app->cars[i], g_car_name) == 0) app->cars_sel = i;
+                if(strcmp(app->cars[i], G.car_name) == 0) app->cars_sel = i;
             }
             app->cars_scroll = 0;
             list_fix_scroll(app->cars_sel, &app->cars_scroll, SET_VISIBLE);
@@ -2625,7 +2684,7 @@ static bool on_input_id_edit(App* app, const InputEvent* ev) {
             snprintf(app->edit_msg, sizeof(app->edit_msg), "ID already in use!");
             return true;
         }
-        if(memcmp(g_id[app->edit_wheel], app->edit_id, ID_MAX) != 0) {
+        if(memcmp(G.id[app->edit_wheel], app->edit_id, ID_MAX) != 0) {
             wheel_set_id(app->edit_wheel, app->edit_id);
             snprintf(app->set_msg, sizeof(app->set_msg), "ID updated");
         } else {
@@ -2643,7 +2702,35 @@ static bool on_input_id_edit(App* app, const InputEvent* ev) {
     }
 }
 
+static bool lf_abort_cb(void* ctx) {
+    return tx_poll_abort((App*)ctx);
+}
+
+/* Impulso LF 125 kHz per svegliare i sensori. Il ricevitore sub-GHz resta attivo
+ * (hardware separato): la risposta del sensore arriva subito dopo l'impulso. */
+static void pair_lf_wake(App* app) {
+    if(app->utd_fail) return;
+    app->swallow_key = (int8_t)InputKeyUp; /* ignora i Repeat/Short residui del tasto tenuto */
+    app->lf_active = true;
+    snprintf(app->pair_msg, sizeof(app->pair_msg), "LF wake...");
+    ui_refresh(app);
+
+    state_unlock();
+    bool done = lf_wake_pulse(LF_WAKE_BURST_MS, lf_abort_cb, app);
+    state_lock();
+
+    app->lf_active = false;
+    /* AUTO: i sensori rispondono subito dopo l'impulso, quindi il profilo in ascolto
+     * non deve cambiare nel mezzo: riparte un turno intero di AUTO_HOP_MS */
+    app->rx_hop_tick = furi_get_tick();
+    snprintf(app->pair_msg, sizeof(app->pair_msg), done ? "LF sent, listening" : "LF aborted");
+}
+
 static bool on_input_pair(App* app, const InputEvent* ev) {
+    if(ev->type == InputTypeLong && ev->key == InputKeyUp) {
+        pair_lf_wake(app);
+        return true;
+    }
     if(ev->type == InputTypeLong && ev->key == InputKeyOk) {
         app->pair_n = 0;
         app->pair_sel = 0;
@@ -2737,8 +2824,8 @@ static bool on_input_cars(App* app, const InputEvent* ev) {
             char name[CAR_NAME_LEN + 1];
             snprintf(name, sizeof(name), "%s", app->cars[app->cars_sel]);
             car_delete(name);
-            if(strcmp(name, g_car_name) == 0) {
-                g_car_name[0] = 0;
+            if(strcmp(name, G.car_name) == 0) {
+                G.car_name[0] = 0;
                 active_clear(); /* all'avvio non deve ricaricare l'auto eliminata */
             }
             cars_scan(app);
@@ -2838,17 +2925,28 @@ int32_t universal_tpms_dashboard_app(void* p) {
     memset(app, 0, sizeof(App));
     app->screen = ScreenMenu;
     app->running = true;
+    app->swallow_key = -1;
+    g_lock = furi_mutex_alloc(FuriMutexTypeNormal);
 
     /* stato iniziale: ID predefiniti, dati TX provvisori, poi ultima auto salvata */
-    g_proto = PROTO_NATIVE;
-    g_radio = 3U;
-    for(uint8_t i = 0; i < N_WHEELS; i++) default_id(i, true, g_id[i]);
-    memcpy(g_tx, k_tx_default, sizeof(g_tx));
-    memset(g_rx, 0, sizeof(g_rx));
-    g_car_name[0] = 0;
-    cfg_snapshot(&g_saved);
-    utd_init();
+    G.proto = PROTO_NATIVE;
+    G.radio = 3U;
+    for(uint8_t i = 0; i < N_WHEELS; i++) default_id(i, true, G.id[i]);
+    memcpy(G.tx, k_tx_default, sizeof(G.tx));
+    memset(G.rx, 0, sizeof(G.rx));
+    G.car_name[0] = 0;
+    cfg_snapshot(&G.saved);
+    if(!utd_init()) {
+        FURI_LOG_E(TAG, "utd_init failed: only the native Nissan/Renault type is available");
+    }
     legacy_migrate(); /* auto e config della vecchia app Nissan, copiate al primo avvio */
+    {
+        /* chiude eventuali salvataggi interrotti (spegnimento, crash) */
+        Storage* st = furi_record_open(RECORD_STORAGE);
+        safefile_recover_dir(st, CONFIG_DIR);
+        safefile_recover_dir(st, CARS_DIR);
+        furi_record_close(RECORD_STORAGE);
+    }
     active_load(); /* ultima auto usata, se c'e' */
 
     app->q = furi_message_queue_alloc(8, sizeof(InputEvent));
@@ -2868,33 +2966,47 @@ int32_t universal_tpms_dashboard_app(void* p) {
         bool changed = false;
 
         /* 1) ricezione: svuota gli impulsi e decodifica */
-        if(app->rx_active) changed = rx_poll(app);
+        state_lock();
+        if(app->rx_active) {
+            changed = rx_poll(app);
+            /* picco con decadimento lento (~50 dB/s): un burst del sensore dura pochi ms */
+            float r = furi_hal_subghz_get_rssi();
+            app->rssi_peak = (r > app->rssi_peak) ? r : (app->rssi_peak - 0.25f);
+            if(app->rssi_peak < -120.0f) app->rssi_peak = -120.0f;
+        }
         if(profiles_scan_poll(app)) changed = true;
+        state_unlock();
 
         /* 2) tasti (in RX attesa breve, per non far traboccare il buffer) */
         uint32_t timeout = app->rx_active ? 5U : 100U;
         if(furi_message_queue_get(app->q, &ev, timeout) == FuriStatusOk) {
-            if(on_input(app, &ev)) changed = true;
+            state_lock();
+            if(!swallow_event(app, &ev) && on_input(app, &ev)) changed = true;
+            state_unlock();
         }
 
         /* 3) ridisegna su evento, e comunque ogni secondo (eta' dei dati) */
         uint32_t now = furi_get_tick();
         if(changed || (now - last_draw) >= 1000U) {
-            view_port_update(app->vp);
+            view_port_update(app->vp); /* senza lock: vedi commento su g_lock */
             last_draw = now;
         }
     }
 
-    profiles_scan_stop(app);
+    state_lock();
+    profiles_scan_stop();
     rx_leave(app);
+    state_unlock();
     utd_deinit();
     notification_message(app->notif, &sequence_reset_rgb);
     furi_record_close(RECORD_NOTIFICATION);
 
-    gui_remove_view_port(gui, app->vp);
+    gui_remove_view_port(gui, app->vp); /* dopo questo draw_cb non gira piu' */
     furi_record_close(RECORD_GUI);
     view_port_free(app->vp);
     furi_message_queue_free(app->q);
+    furi_mutex_free(g_lock);
+    g_lock = NULL;
     free(app);
     return 0;
 }

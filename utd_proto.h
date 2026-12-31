@@ -10,6 +10,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <lib/toolbox/level_duration.h>
+
 #include "tpms_encoder.h"
 
 #ifdef __cplusplus
@@ -70,6 +72,13 @@ bool utd_rx_scan(UtdFrame* out);
 /* ---- TX ---------------------------------------------------------------- */
 bool utd_tx_allowed(uint8_t profile);
 bool utd_transmit(const UtdTx* tx);
+
+/* Trasmissione sub-GHz asincrona a basso livello, con timeout di sicurezza (10 s):
+ * usata sia dai codec di TPMS-Editor sia dal codec nativo. `yield` fornisce gli
+ * impulsi (level_duration_reset() = fine). false se la frequenza non e' permessa
+ * nella regione, se il TX non parte o se scade il timeout. */
+typedef LevelDuration (*UtdTxYield)(void* ctx);
+bool utd_radio_tx(uint32_t freq_hz, const uint8_t* preset, UtdTxYield yield, void* ctx);
 
 /* ---- informazioni sui protocolli ---------------------------------------- */
 uint8_t utd_kind_id_len(TpmsEncoderKind kind);
