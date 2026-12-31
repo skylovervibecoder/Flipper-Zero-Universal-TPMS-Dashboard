@@ -10,7 +10,7 @@ all: syntax test_native_codec test_safe_file
 
 # Controllo sintattico dell'app e dei moduli contro stub delle API Flipper
 syntax:
-	for f in universal_tpms_dashboard.c utd_proto.c safe_file.c lf_wake.c native_codec.c; do \
+	for f in universal_tpms_dashboard.c utd_proto.c radio_device.c safe_file.c lf_wake.c native_codec.c; do \
 	  $(CC) -std=gnu11 -fsyntax-only -Wall -Wextra $(STUBS) -I$(APP) $(APP)/$$f || exit 1; done
 	@echo "syntax: OK"
 
